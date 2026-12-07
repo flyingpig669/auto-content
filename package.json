@@ -1,0 +1,31 @@
+{
+  "name": "douyin-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "dev": "npm run build && CONTENT_HUB_DEV=1 node dist/service.js",
+    "mcp": "node dist/mcp.js",
+    "service": "node dist/service.js",
+    "service:install": "npm run build && node scripts/launch-agent.mjs install",
+    "service:uninstall": "node scripts/launch-agent.mjs uninstall",
+    "service:restart": "npm run build && node scripts/launch-agent.mjs restart",
+    "service:status": "node scripts/launch-agent.mjs status"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "opencc-js": "1.4.2",
+    "playwright": "1.65.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "5.9.3"
+  }
+}

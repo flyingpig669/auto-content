@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "内容助手 · X 标签页连接",
+  "version": "0.4.0",
+  "description": "授权当前 X 标签页给本机内容助手搜索和截图。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1ltAM1/BYOWjTgJFOw9JTKnrUGnX6wRnMTltZz+6FlqpzpnOkinAItNAnyFrBHCcwYeieDoLiSSmssiaPHi5VdIwVy34xBVMOURJ26bN3YQMuRynXkaPtmPpG0ugwyzRUQTCyngwdn0xrCoVGOOx0MpcMod6FgMFri/NuyhdUazN8hanUm/D3jDwt2butQdPOab67TxwnHFUbtCtK5XaDHkp7Lh7lQCbP55XbyOBhBXECqfpWnNRh3UzZf86vxsv5RhMIDx8xcwY1K9jJw9YxyIdFCME/2kfUjMOAuM2Z4Ew6+O7SE9ob80oj+Rfl0wARsfX6ZLEkRh0S+UaOKP9TwIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "授权当前 X 标签页"
+  },
+  "externally_connectable": {
+    "matches": [
+      "http://127.0.0.1/*"
+    ]
+  }
+}
