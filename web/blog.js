@@ -329,6 +329,38 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
   byId('blog-ai-generate-render')?.addEventListener('click', () => action(form, feedback, () => runAiGenerate({ fromTrends: false, autoRender: true })));
   byId('blog-ai-from-trends')?.addEventListener('click', () => action(form, feedback, () => runAiGenerate({ fromTrends: true, autoRender: false })));
 
+  byId('blog-polish-btn')?.addEventListener('click', () => action(form, feedback, async () => {
+    const source = markdownInput.value;
+    const articleId = idInput.value;
+    if (!source.trim()) throw new Error('请先输入要润色的正文。');
+    message(feedback, '正在由大模型润色正文…');
+    const result = await api('/api/blogs/generate', {
+      style: 'polish',
+      authorName: authorInput.value.trim() || 'PhyAI',
+      existingMarkdown: source,
+    });
+    const { dialog, body } = openModal('预览润色后的正文');
+    const preview = el('textarea');
+    preview.rows = 12;
+    preview.readOnly = true;
+    preview.setAttribute('aria-label', '润色后的 Markdown 正文');
+    preview.value = result.markdown;
+    const controls = el('div', undefined, 'actions');
+    controls.append(button('应用润色', () => {
+      if (markdownInput.value !== source || idInput.value !== articleId) {
+        dialog.close();
+        message(feedback, '正文已经变更。请对当前正文重新运行 AI 润色。', true);
+        return;
+      }
+      markdownInput.value = result.markdown;
+      renderPreview(null);
+      dialog.close();
+      message(feedback, '已应用润色。可继续编辑正文或重新渲染卡片。');
+    }, 'primary'), button('保留原文', () => dialog.close(), 'secondary'));
+    body.append(preview, controls);
+    return { message: '润色完成，请核对后应用。' };
+  }));
+
   async function runAutofill({ overwrite = true } = {}) {
     const md = markdownInput.value.trim();
     if (!md) throw new Error('请先在下方输入 Markdown 正文内容。');
