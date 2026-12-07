@@ -151,7 +151,7 @@ export function registerBlogRoutes(
             content,
             scheduledAt: body.scheduledAt,
             mode: body.mode,
-          });
+          }, qctx.checkpoint);
           qctx.setStage('正在核对发布结果…', 90);
           const ok = ['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state);
           const workUrl = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : null);
@@ -165,6 +165,7 @@ export function registerBlogRoutes(
               ? `已排期 · ${job.scheduledAtBeijing}`
               : (job.message || job.receipt || (ok ? '已提交抖音发布' : `任务状态：${job.state}`)),
             failed: !ok,
+            requiresReview: job.state === 'unknown',
           };
         },
       );

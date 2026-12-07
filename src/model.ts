@@ -238,3 +238,9 @@ export function beijing(ms: number) {
 }
 
 export class UserAction extends Error {}
+
+export class VerificationRequired extends UserAction {
+  constructor() {
+    super('抖音要求人工验证。请在专用 Chrome 完成验证码或安全验证，再恢复任务。');
+  }
+}

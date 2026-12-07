@@ -83,6 +83,7 @@ function editor(kind) {
 test('Chrome 模拟创作者中心，真实执行三套上传、预览、提交和作品回查', {timeout:60000}, async t => {
   const root = await mkdtemp(join(tmpdir(), 'douyin-browser-'));
   const releases = [];
+  let verification = false;
   const userAgents = [];
   const server = createServer(async (req, res) => {
     userAgents.push(req.headers['user-agent'] ?? '');
@@ -135,7 +136,7 @@ test('Chrome 模拟创作者中心，真实执行三套上传、预览、提交�
       </script>`);
       return;
     }
-    res.end(editor(req.url.slice(1)));
+    res.end(verification ? '<label>短信验证码 <input autocomplete="one-time-code"></label>' : editor(req.url.slice(1)));
   });
   server.listen(0,'127.0.0.1');
   await once(server, 'listening');
@@ -198,5 +199,9 @@ test('Chrome 模拟创作者中心，真实执行三套上传、预览、提交�
   }), '取消成功');
   assert.equal((await browser.works('main','owner1'))[2].scheduledAt,null);
   await assert.rejects(browser.works('main','other-account'), /不符/);
+  verification = true;
+  await assert.rejects(browser.prepare('main', 'owner1', cases[0].content, null), /人工验证/);
+  assert.equal(await browser.verificationRequired('main'), true);
+  assert.equal(releases.length, 3);
   assert.ok(userAgents.length > 0 && userAgents.every(agent => agent.includes('HeadlessChrome')));
 });

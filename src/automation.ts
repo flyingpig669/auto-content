@@ -1,3 +1,4 @@
+import type { PublishCheckpoint } from './queue.js';
 import { randomUUID } from 'node:crypto';
 import type { Agent } from './agent.js';
 import type { AutomationItemLog, AutomationRule, AutomationRun, BilingualConfig, Content, MusicConfig, SavedSearchProfile } from './model.js';
@@ -204,6 +205,7 @@ export class AutomationEngine {
       visibility?: AutomationRule['visibility'];
       scheduledAt?: string;
       mode?: 'auto' | 'local';
+      checkpoint?: PublishCheckpoint;
     } = {},
   ) {
     const rule = this.store.getAutomationState().rule;
@@ -222,7 +224,7 @@ export class AutomationEngine {
         content,
         scheduledAt: options.scheduledAt,
         mode: options.mode ?? 'auto',
-      });
+      }, options.checkpoint);
     }, bilingual);
     if (['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state)) {
       this.store.markArchivePublished(archiveId, account, job.previewId, job.musicLabel ?? undefined);
@@ -230,7 +232,7 @@ export class AutomationEngine {
     return job;
   }
 
-  run(trigger: 'manual' | 'schedule' = 'manual', options: { skipSearch?: boolean } = {}): Promise<AutomationRun> {
+  run(trigger: 'manual' | 'schedule' = 'manual', options: { skipSearch?: boolean; checkpoint?: PublishCheckpoint } = {}): Promise<AutomationRun> {
     if (this.runningPromise) throw new UserAction('全自动流水线正在执行中，请稍候。');
     const task = this.executeRun(trigger, options).finally(() => {
       if (this.runningPromise === task) this.runningPromise = null;
@@ -249,7 +251,7 @@ export class AutomationEngine {
     await this.run('schedule').catch(() => {});
   }
 
-  private async executeRun(trigger: 'manual' | 'schedule', options: { skipSearch?: boolean } = {}): Promise<AutomationRun> {
+  private async executeRun(trigger: 'manual' | 'schedule', options: { skipSearch?: boolean; checkpoint?: PublishCheckpoint } = {}): Promise<AutomationRun> {
     const startedAt = this.now();
     const state = this.store.getAutomationState();
     const rule = state.rule;
@@ -315,6 +317,7 @@ export class AutomationEngine {
         let failed = 0;
         let scheduleIndex = 0;
         for (const candidate of candidates) {
+          await options.checkpoint?.();
           const scheduledAt = rule.dispatchMode === 'staggered'
             ? isoBeijing(this.now() + (++scheduleIndex) * rule.staggerMinutes * 60_000)
             : undefined;
@@ -351,7 +354,7 @@ export class AutomationEngine {
                   content: c.content,
                   scheduledAt: c.scheduledAt,
                   mode: c.rule.dispatchMode === 'staggered' && c.rule.staggerMinutes < 120 ? 'local' : 'auto',
-                });
+                }, options.checkpoint);
                 c.job = job;
                 const ok = ['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state);
                 const workUrl = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : undefined);

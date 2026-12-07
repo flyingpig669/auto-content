@@ -1184,6 +1184,18 @@ textarea:focus-visible {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.85); }
 }
+.queue-verification {
+  position: fixed;
+  z-index: 50;
+  inset: 1rem 1rem auto auto;
+  width: min(26rem, calc(100% - 2rem));
+  padding: 0.9rem 1rem;
+  border: 1px solid #a85100;
+  border-radius: 0.6rem;
+  color: #502600;
+  background: #fff2db;
+}
+.queue-verification a { display: block; margin-top: 0.25rem; color: inherit; }
 .queue-dock {
   position: fixed;
   right: 18px;

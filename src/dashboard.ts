@@ -115,5 +115,5 @@ export async function startDashboard(
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('配置中心地址不可用。');
   boundPort = address.port;
-  return { server, app, url: `http://${host}:${address.port}` };
+  return { server, app, queue, url: `http://${host}:${address.port}` };
 }

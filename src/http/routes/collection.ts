@@ -188,7 +188,7 @@ export function registerCollectionRoutes(
         async qctx => {
           qctx.setStage(`正在按「${imageSummary}」上传填表并挂载配乐…`, 45);
           if (!agent.douyin_auto_publish) throw new UserAction('自动发布服务不可用。');
-          const job = await agent.douyin_auto_publish({ account, content, scheduledAt, mode });
+          const job = await agent.douyin_auto_publish({ account, content, scheduledAt, mode }, qctx.checkpoint);
           qctx.setStage('正在核对发布结果…', 90);
           const ok = ['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state);
           const workUrl = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : null);
@@ -203,6 +203,7 @@ export function registerCollectionRoutes(
               ? `已排期 · ${job.scheduledAtBeijing}`
               : (job.message || job.receipt || (ok ? '已提交抖音发布' : `任务状态：${job.state}`)),
             failed: !ok,
+            requiresReview: job.state === 'unknown',
           };
         },
       );

@@ -1,7 +1,9 @@
 import type { BrowserAdapter } from './browser.js';
 import { importContent, verifyContent } from './assets.js';
-import { beijing, LATE_MS, UserAction } from './model.js';
+import { beijing, LATE_MS, UserAction, VerificationRequired } from './model.js';
 import type { Content, Input, Job, Publish, ScheduleChange, Work } from './model.js';
+import type { PublishCheckpoint } from './queue.js';
+import type { PublishDiagnosis } from './publish-diagnosis.js';
 import { Store } from './store.js';
 
 const previewLifetime = 30 * 60_000;
@@ -9,7 +11,7 @@ const previewLifetime = 30 * 60_000;
 export class Agent {
   private readonly pending = new Map<string, Promise<unknown>>();
   constructor(private readonly store: Store, private readonly browser: BrowserAdapter, private readonly root: string,
-    private readonly now: () => number = Date.now) {}
+    private readonly now: () => number = Date.now, private readonly diagnose?: PublishDiagnosis) {}
 
   private serial<T>(account: string, run: () => Promise<T> | T) {
     const next = (this.pending.get(account) ?? Promise.resolve()).catch(() => {}).then(run);
@@ -119,7 +121,34 @@ export class Agent {
     return { removed: this.store.deleteDraft(account, draftId) };
   }
 
-  douyin_preview({draftId, scheduledAt, mode}: Input<'douyin_preview'>) {
+  private async isVerification(account: string, error: unknown) {
+    return error instanceof VerificationRequired ||
+      Boolean(await this.browser.verificationRequired?.(account).catch(() => false));
+  }
+
+  private async waitForVerification(account: string, checkpoint?: PublishCheckpoint) {
+    const verification = new VerificationRequired();
+    if (!checkpoint) throw verification;
+    const waiting = checkpoint(verification.message, account);
+    void this.browser.open(account).catch(() => {});
+    await waiting;
+  }
+
+  private async publishIssue(stage: Parameters<PublishDiagnosis>[0], error: unknown) {
+    const message = issue(error);
+    if (!this.diagnose || (error instanceof UserAction && /账号|扫码|验证|退出|请重新预览/u.test(message))) return message;
+    const reason = /超时/u.test(message) ? '浏览器操作超时'
+      : /上传|素材/u.test(message) ? '素材或上传控件异常'
+        : /可见/u.test(message) ? '无法核验作品可见范围'
+          : /排期|定时|日期|时间控件/u.test(message) ? '无法核验排期设置'
+            : /页面|按钮|控件/u.test(message) ? '页面控件异常'
+              : '未知技术故障';
+    const advice = await this.diagnose(stage, reason);
+    return `${message}
+${advice}`;
+  }
+
+  douyin_preview({draftId, scheduledAt, mode}: Input<'douyin_preview'>, checkpoint?: PublishCheckpoint) {
     const account = this.store.draft(draftId).account;
     return this.serial(account, async () => {
       const draft = this.store.draft(draftId);
@@ -128,13 +157,25 @@ export class Agent {
       this.future(at);
       if (at === null && mode === 'local') throw new UserAction('本机排期需要指定发布时间。');
       let execution: Publish['mode'] = at === null ? 'now' : mode === 'local' ? 'local' : 'native';
-      let preview = await this.browser.prepare(account, identity, draft.content, execution === 'native' ? at : null);
+      const prepare = async (time: number | null) => {
+        while (true) {
+          try {
+            return await this.browser.prepare(account, identity, draft.content, time);
+          } catch (error) {
+            if (!(await this.isVerification(account, error))) {
+              throw new UserAction(await this.publishIssue('准备发布预览', error));
+            }
+            await this.waitForVerification(account, checkpoint);
+          }
+        }
+      };
+      let preview = await prepare(execution === 'native' ? at : null);
       const fallback = !preview.supported && execution === 'native' ? preview.reason ?? '抖音没有可用的定时入口。' : null;
       if (fallback) {
         execution = 'local';
-        preview = await this.browser.prepare(account, identity, draft.content, null);
+        preview = await prepare(null);
       }
-      if (!preview.supported) throw new UserAction('无法准备发布预览，请检查浏览器。');
+      if (!preview.supported) throw new UserAction(await this.publishIssue('准备发布预览', new UserAction('无法准备发布预览，请检查浏览器。')));
       if (execution === 'native') this.future(at);
       const job = this.store.preview(account, {
         type: 'publish', draft, identity, scheduledAt: at, mode: execution,
@@ -155,7 +196,8 @@ export class Agent {
     content?: Content;
     scheduledAt?: string;
     mode?: 'auto' | 'local';
-  }) {
+  }, checkpoint?: PublishCheckpoint) {
+    await checkpoint?.();
     let targetDraftId = input.draftId;
     if (input.content) {
       const saved = await this.douyin_save_draft({
@@ -170,9 +212,10 @@ export class Agent {
       draftId: targetDraftId,
       scheduledAt: input.scheduledAt,
       mode: input.mode ?? 'auto',
-    });
+    }, checkpoint);
+    await checkpoint?.();
     const confirmed = await this.douyin_confirm({ previewId: prepared.previewId });
-    return this.douyin_submit({ submissionId: confirmed.submissionId! });
+    return this.douyin_submit({ submissionId: confirmed.submissionId! }, checkpoint);
   }
 
   douyin_confirm({previewId}: Input<'douyin_confirm'>) {
@@ -186,27 +229,29 @@ export class Agent {
     });
   }
 
-  douyin_submit({submissionId}: Input<'douyin_submit'>) {
+  douyin_submit({submissionId}: Input<'douyin_submit'>, checkpoint?: PublishCheckpoint) {
     const current = this.store.job(submissionId, true);
     return this.serial(current.account, async () => {
       const job = this.store.job(submissionId, true);
       if (job.state !== 'confirmed') return publicJob(job);
+      await checkpoint?.();
       this.confirmable(job);
       const operation = job.operation;
       if (operation.type === 'publish' && operation.mode === 'local') {
         return publicJob(this.store.update(job, 'queued', {dueAt: operation.scheduledAt}));
       }
-      return publicJob(await this.execute(job));
+      return publicJob(await this.execute(job, checkpoint));
     });
   }
 
-  private async execute(job: Job): Promise<Job> {
+  private async execute(job: Job, checkpoint?: PublishCheckpoint): Promise<Job> {
     const operation = job.operation;
     let running: Job | undefined;
     const mark = (evidence: Job['evidence']) => {
       if (running) throw new Error('操作已标记提交。');
       running = this.store.update(job, 'running', {evidence});
     };
+    let browserStarted = false;
     try {
       this.assertIdentity(job);
       if (operation.type === 'publish') {
@@ -214,6 +259,7 @@ export class Agent {
         await verifyContent(this.root, operation.draft.content);
         const nativeAt = operation.mode === 'native' ? operation.scheduledAt : null;
         this.future(nativeAt);
+        browserStarted = true;
         const before = await this.browser.works(job.account, operation.identity, 1, operation.draft.content.kind);
         if (before.some(work => !work.id && comparable(work.title, operation))) {
           throw new UserAction('列表中有同标题作品且无法读取其 ID，暂时无法可靠回查新作品。');
@@ -221,15 +267,22 @@ export class Agent {
         const ids = before.flatMap(work => work.id ? [work.id] : []);
         const receipt = await this.browser.submit(job.account, operation.identity, operation.draft.content, nativeAt,
           operation.visibilityLabel, () => {
+            this.assertIdentity(job);
+            this.assertDraftVersion(job);
+            if (checkpoint) this.confirmable(job);
             this.future(nativeAt);
             mark({before: ids});
-          });
+          }, checkpoint);
         if (!running) throw new Error('浏览器没有记录提交动作。');
         const pending = this.store.update(running, receipt ? 'submitted' : 'unknown', {
           evidence: {...running.evidence, receipt},
         });
         running = pending;
-        return await this.reconcile(pending);
+        const result = await this.reconcile(pending);
+        if (result.state !== 'unknown' || !this.diagnose) return result;
+        const advice = await this.diagnose('回查提交结果', '未能唯一匹配平台作品');
+        return this.store.update(result, 'unknown', { error: `${result.error ?? '请核对原提交记录。'}
+${advice}` });
       }
 
       if (operation.request.target.type === 'local') {
@@ -266,8 +319,30 @@ export class Agent {
       running = pending;
       return await this.reconcile(pending);
     } catch (error) {
+      if (operation.type === 'publish' && browserStarted && await this.isVerification(job.account, error)) {
+        if (!running && checkpoint) {
+          await this.waitForVerification(job.account, checkpoint);
+          return this.execute(job, checkpoint);
+        }
+        const verification = new VerificationRequired();
+        if (!running) return this.store.update(job, 'blocked', { error: verification.message });
+        const pending = this.store.update(running, 'unknown', { error: verification.message });
+        if (!checkpoint) return pending;
+        while (true) {
+          await this.waitForVerification(job.account, checkpoint);
+          try {
+            if (await this.browser.verificationRequired?.(job.account)) continue;
+            return await this.reconcile(pending);
+          } catch (reconcileError) {
+            if (!(await this.isVerification(job.account, reconcileError))) return pending;
+          }
+        }
+      }
+      const message = operation.type === 'publish' && browserStarted
+        ? await this.publishIssue(running ? '回查提交结果' : '提交前检查', error)
+        : issue(error);
       return this.store.update(running ?? job, running ? 'unknown' : error instanceof UserAction ? 'blocked' : 'failed', {
-        error: issue(error),
+        error: message,
       });
     }
   }

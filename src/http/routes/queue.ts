@@ -79,6 +79,7 @@ export function registerQueueRoutes(
             visibility: body.visibility,
             scheduledAt: body.scheduledAt,
             mode: body.mode,
+            checkpoint: qctx.checkpoint,
           });
           qctx.setStage('正在核对发布结果…', 90);
           const ok = ['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state);
@@ -93,6 +94,7 @@ export function registerQueueRoutes(
               ? `已排期 · ${job.scheduledAtBeijing}`
               : (job.message || job.receipt || (ok ? '已提交抖音发布' : `任务状态：${job.state}`)),
             failed: !ok,
+            requiresReview: job.state === 'unknown',
           };
         },
       );
@@ -122,7 +124,7 @@ export function registerQueueRoutes(
               content: body.content,
               scheduledAt: body.scheduledAt,
               mode: body.mode,
-            });
+            }, qctx.checkpoint);
           } else {
             let draftId = body.draftId;
             if (body.content) {
@@ -132,6 +134,7 @@ export function registerQueueRoutes(
             if (!draftId) throw new UserAction('缺少可发布的草稿或作品内容。');
             const prepared = await agent.douyin_preview({ draftId, scheduledAt: body.scheduledAt, mode: body.mode });
             const confirmed = await agent.douyin_confirm({ previewId: prepared.previewId });
+            await qctx.checkpoint();
             job = await agent.douyin_submit({ submissionId: confirmed.submissionId! });
           }
           qctx.setStage('正在核对发布结果…', 90);
@@ -146,6 +149,7 @@ export function registerQueueRoutes(
               ? `已排期 · ${job.scheduledAtBeijing}`
               : (job.message || job.receipt || (ok ? '已提交抖音发布' : `任务状态：${job.state}`)),
             failed: !ok,
+            requiresReview: job.state === 'unknown',
           };
         },
       );
@@ -156,23 +160,31 @@ export function registerQueueRoutes(
     if (!automation) throw new UserAction('全自动发布服务不可用。');
     const rule = automation.status().rule;
     const task = queue.enqueue(
-      { kind: 'automation_run', title: '全自动流水线执行', account: rule.account || '' },
+      { kind: 'automation_run', title: '全自动流水线执行', account: rule.account || '', maxAutoRetries: 0 },
       async qctx => {
         qctx.setStage('正在执行全自动筛选、翻译、配乐与发布…', 40);
-        const run = await automation.run('manual', { skipSearch: body.skipSearch });
+        const run = await automation.run('manual', { skipSearch: body.skipSearch, checkpoint: qctx.checkpoint });
         qctx.setStage('流水线执行结束', 95);
-        const firstOk = run.items.find(item => item.workUrl || item.submissionId);
+        const unresolved = run.items.find(item => item.status === 'failed' && item.submissionId);
+        const firstOk = unresolved ?? run.items.find(item => item.workUrl || item.submissionId);
         return {
           title: `全自动流水线（${run.items.length} 条）`,
           musicLabel: firstOk?.musicLabel ?? null,
           workUrl: firstOk?.workUrl ?? null,
           submissionId: firstOk?.submissionId ?? null,
-          message: run.summary,
-          failed: run.status === 'failed',
+          message: unresolved?.message ?? run.summary,
+          failed: run.status === 'failed' || Boolean(unresolved),
+          requiresReview: Boolean(unresolved),
         };
       },
     );
     ctx.json(200, { task, queue: queue.snapshot() });
+  });
+
+  app.post('/api/queue/pause', async ctx => {
+    const { id, paused } = await ctx.body(z.strictObject({ id: z.string().uuid().optional(), paused: z.boolean() }));
+    queue.setPaused(paused, id);
+    ctx.json(200, { queue: queue.snapshot() });
   });
 
   app.post('/api/queue/cancel', async ctx => {

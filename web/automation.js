@@ -244,7 +244,7 @@ export function mountAutomation({ api, byId, message, action, onStatusChanged, q
           });
           rowActions.append(refreshBtn);
         }
-        if (item.status === 'failed' && item.archiveId) {
+        if (item.status === 'failed' && item.archiveId && !item.submissionId) {
           const retryBtn = button('重试发布此条', async () => {
             retryBtn.disabled = true;
             try {

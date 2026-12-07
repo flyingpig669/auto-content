@@ -58,8 +58,9 @@ export function registerAutomationRoutes(app: HttpApp, deps: { automation?: Auto
         { kind: 'automation_run', title: '全自动流水线执行', account: automation.status().rule.account || '' },
         async qctx => {
           qctx.setStage('正在执行全自动筛选、翻译、配乐与提交…', 45);
-          const result = await execute();
-          const first = result.items.find(item => item.workUrl || item.submissionId);
+          const result = await automation.run('manual', { skipSearch: body.skipSearch, checkpoint: qctx.checkpoint });
+          const unresolved = result.items.find(item => item.status === 'failed' && item.submissionId);
+          const first = unresolved ?? result.items.find(item => item.workUrl || item.submissionId);
           return {
             value: result,
             summary: {
@@ -67,8 +68,9 @@ export function registerAutomationRoutes(app: HttpApp, deps: { automation?: Auto
               musicLabel: first?.musicLabel ?? null,
               workUrl: first?.workUrl ?? null,
               submissionId: first?.submissionId ?? null,
-              message: result.summary,
-              failed: result.status === 'failed',
+              message: unresolved?.message ?? result.summary,
+              failed: result.status === 'failed' || Boolean(unresolved),
+              requiresReview: Boolean(unresolved),
             },
           };
         },

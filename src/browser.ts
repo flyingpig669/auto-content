@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 import type { BrowserContext, Locator, Page } from 'playwright';
-import { beijing, HOME, MANAGE, UserAction } from './model.js';
+import { beijing, HOME, MANAGE, UserAction, VerificationRequired } from './model.js';
 import type { Content, Kind, ScheduleChange, Work } from './model.js';
 import { MusicSelector } from './browser/music.js';
 import type { HistoryMusicList } from './browser/music.js';
@@ -31,7 +31,8 @@ export interface BrowserAdapter {
   identity(account: string): Promise<string>;
   prepare(account: string, identity: string, content: Content, scheduledAt: number | null): Promise<Prepared>;
   submit(account: string, identity: string, content: Content, scheduledAt: number | null, visibility: string,
-    beforeClick: () => void): Promise<string | undefined>;
+    beforeClick: () => void, checkpoint?: () => Promise<void>): Promise<string | undefined>;
+  verificationRequired?(account: string): Promise<boolean>;
   works(account: string, identity: string, page?: number, kind?: Kind): Promise<Work[]>;
   historyMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
   favoriteMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
@@ -62,9 +63,19 @@ async function unique(candidates: Locator[]) {
   }
   return null;
 }
+async function hasVerification(page: Page) {
+  const controls = page.locator('input[autocomplete="one-time-code"], input[placeholder*="验证码"], iframe[src*="captcha" i], iframe[title*="验证码"]')
+    .or(page.getByText(/^(请输入(短信)?验证码|请完成安全验证|请完成下方验证|请完成验证|拖动滑块完成验证|获取短信验证码|发送验证码)$/u, { exact: true }));
+  return await controls.filter({ visible: true }).count() > 0;
+}
+async function requireVerified(page: Page) {
+  if (await hasVerification(page)) throw new VerificationRequired();
+}
 async function waitFor(candidates: Locator[], label: string, ms: number = limits.selector) {
   const until = Date.now() + ms;
+  const page = candidates[0]?.page();
   do {
+    if (page) await requireVerified(page);
     const locator = await unique(candidates);
     if (locator) return locator;
     await new Promise(resolve => setTimeout(resolve, 200));
@@ -176,8 +187,14 @@ export class DouyinBrowser implements BrowserAdapter {
       throw new UserAction('浏览器已离开创作者中心，请在专用窗口完成登录或验证。');
     }
   }
+  async verificationRequired(account: string) {
+    const page = this.sessions.get(account)?.page;
+    return Boolean(page && !page.isClosed() && await hasVerification(page));
+  }
+
   private async navigate(page: Page, url: string) {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await requireVerified(page);
     this.assertOrigin(page);
   }
   private async session(account: string, background = true) {
@@ -226,8 +243,14 @@ export class DouyinBrowser implements BrowserAdapter {
     }
   }
   async open(account: string, reset = false) {
+    const previousUrl = this.sessions.get(account)?.page.url();
     const { context, page } = await this.session(account, false);
-    if (reset || page.url() === 'about:blank') await this.navigate(page, this.origin);
+    if (reset || page.url() === 'about:blank') {
+      const canRestore = !reset && previousUrl && new URL(previousUrl).origin === new URL(this.origin).origin;
+      await this.navigate(page, canRestore ? previousUrl : this.origin).catch(error => {
+        if (!(error instanceof VerificationRequired)) throw error;
+      });
+    }
     try {
       const cdp = await context.newCDPSession(page);
       const { windowId } = await cdp.send('Browser.getWindowForTarget');
@@ -263,6 +286,7 @@ export class DouyinBrowser implements BrowserAdapter {
       let expanded = false;
       const end = Date.now() + 7_000;
       do {
+        await requireVerified(probe);
         const accountId = await unique(selectors);
         if (accountId) {
           const attribute = await accountId.getAttribute('data-douyin-account-id');
@@ -444,6 +468,7 @@ export class DouyinBrowser implements BrowserAdapter {
         page.locator('label').filter({has: page.locator('input:checked')}).filter({hasText: /^定时发布$/})]);
       if (selected) await pressOption(page, /^(立即发布|立即)$/, '立即发布');
     }
+    await requireVerified(page);
     this.assertOrigin(page);
     return { supported, visibilityLabel, ...(musicLabel ? { musicLabel } : {}), formSummary: normalized(formSummary), ...(!supported && {reason: '该页面未提供可用的原生定时入口或该时间不受支持。'}) };
   }
@@ -473,7 +498,7 @@ export class DouyinBrowser implements BrowserAdapter {
     }
   }
   async submit(account: string, identity: string, content: Content, scheduledAt: number | null,
-    visibility: string, beforeClick: () => void) {
+    visibility: string, beforeClick: () => void, checkpoint?: () => Promise<void>) {
     const prepared = await this.prepare(account, identity, content, scheduledAt);
     if (!prepared.supported || prepared.visibilityLabel !== visibility) {
       throw new UserAction('发布设置和已确认的预览不一致，请重新预览。');
@@ -482,17 +507,22 @@ export class DouyinBrowser implements BrowserAdapter {
     const submit = await waitFor([
       page.getByRole('button', {name: scheduledAt === null ? /^(发布|立即发布|确认发布)$/ : submitLabels}),
     ], '发布按钮', limits.upload);
+    await checkpoint?.();
     await this.verify(account, identity);
+    await requireVerified(page);
     this.assertOrigin(page);
     if (await submit.isDisabled()) throw new UserAction('抖音尚未允许提交，请检查上传进度与页面提示。');
     beforeClick();
     await submit.click();
+    await requireVerified(page);
     const dialog = await unique([page.getByRole('dialog')]);
     if (dialog) {
       const confirm = await unique([dialog.getByRole('button', {name: /^(确认发布|确认定时发布)$/})]);
       if (confirm) await confirm.click();
     }
-    return this.receipt(page, /^(发布成功|提交成功|定时发布设置成功|已提交审核)$/);
+    const receipt = await this.receipt(page, /^(发布成功|提交成功|定时发布设置成功|已提交审核)$/);
+    await requireVerified(page);
+    return receipt;
   }
 
   private async receipt(page: Page, expected: RegExp) {

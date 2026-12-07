@@ -444,6 +444,7 @@
               <option value="3">最多重试 3 次（共 4 次）</option>
               <option value="5">最多重试 5 次（共 6 次）</option>
             </select>
+            <button class="button secondary btn-xs" id="queue-pause" type="button" aria-pressed="false">暂停全部</button>
             <button class="button secondary btn-xs" id="queue-refresh" type="button">刷新队列</button>
             <button class="button quiet btn-xs" id="queue-clear" type="button">清理已结束任务</button>
           </div>
@@ -837,7 +838,7 @@
     <section class="section" id="translation" aria-labelledby="translation-title">
       <div class="section-heading">
         <span class="section-icon dark" aria-hidden="true">译</span>
-        <div><h2 id="translation-title">翻译引擎与大模型配置</h2><p>自动将英文/外文 X 帖子翻译为简体中文（用于中文截图与抖音文案），保存后立即生效，无需重启服务。</p></div>
+        <div><h2 id="translation-title">翻译引擎与大模型配置</h2><p>自动将英文/外文 X 帖子翻译为简体中文（用于中文截图与抖音文案），保存后立即生效，无需重启服务。发布故障分析也使用这里配置的大模型。</p></div>
       </div>
       <form class="panel work-form" id="translation-form" autocomplete="off">
         <div class="provider-heading">
@@ -905,6 +906,7 @@
     </section>
     </section>
   </main>
+  <div class="queue-verification" id="queue-verification" hidden role="alert"></div>
   <aside class="queue-dock" id="queue-dock" aria-live="polite" hidden>
     <div class="queue-dock-head">
       <div class="queue-dock-title">

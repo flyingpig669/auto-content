@@ -103,3 +103,46 @@ test('发布队列：失败自动重试，支持最多尝试次数上限与配�
   assert.equal(cappedRow.attempts, 2);
   assert.equal(cappedRow.maxAttempts, 2);
 });
+
+test('全部暂停与单项暂停独立，等待验证的任务必须单独恢复', async () => {
+  const queue = new PublishQueue({ maxAutoRetries: 0 });
+  queue.setPaused(true);
+  const order = [];
+  const first = queue.enqueue({ kind: 'direct_publish', title: '验证任务', account: 'main' }, async ctx => {
+    order.push('first');
+    await ctx.checkpoint('请输入验证码', 'main');
+    order.push('verified');
+    return {};
+  });
+  const second = queue.enqueue({ kind: 'direct_publish', title: '下一个任务', account: 'main' }, async () => {
+    order.push('second');
+    return {};
+  });
+  queue.setPaused(true, second.id);
+  assert.deepEqual(order, []);
+  queue.setPaused(false);
+  const waiting = queue.snapshot().items.find(item => item.id === first.id);
+  assert.equal(waiting.waitingForResume, true);
+  assert.equal(waiting.verificationMessage, '请输入验证码');
+  queue.setPaused(true);
+  queue.setPaused(false);
+  assert.deepEqual(order, ['first']);
+  queue.setPaused(false, first.id);
+  for (let i = 0; i < 30 && order.length < 2; i++) await sleep(10);
+  assert.deepEqual(order, ['first', 'verified']);
+  queue.setPaused(false, second.id);
+  assert.deepEqual(order, ['first', 'verified', 'second']);
+});
+
+test('提交结果待核对时，禁止队列自动与手动重发', async () => {
+  const queue = new PublishQueue({ maxAutoRetries: 2, retryDelayMs: 20 });
+  let attempts = 0;
+  const task = queue.enqueue({ kind: 'direct_publish', title: '待核对', account: 'main' }, async () => {
+    attempts++;
+    return { failed: true, requiresReview: true, submissionId: 'original' };
+  });
+  for (let i = 0; i < 30 && queue.snapshot().counts.active; i++) await sleep(10);
+  assert.equal(attempts, 1);
+  assert.equal(queue.snapshot().items[0].submissionId, 'original');
+  assert.throws(() => queue.retry(task.id), /回查原发布记录/);
+});

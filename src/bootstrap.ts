@@ -1,3 +1,4 @@
+import { createPublishDiagnosis } from './publish-diagnosis.js';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
@@ -195,8 +196,9 @@ export async function startServiceApp(options: ServiceAppOptions = {}) {
   const store = new Store(join(cfg.root, 'agent.sqlite'));
   const browser = new DouyinBrowser(cfg.root);
   store.recover();
-  const agent = new Agent(store, browser, cfg.root);
   const trends = new Trends(new TrendSettings());
+  const agent = new Agent(store, browser, cfg.root, Date.now,
+    createPublishDiagnosis(() => trends.settings.getTranslationConfig()));
   const xBrowser = new XBrowser(join(trends.settings.root, 'browser-profile'), {
     getTranslationConfig: () => trends.settings.getTranslationConfig(),
   });
@@ -271,6 +273,7 @@ export async function startServiceApp(options: ServiceAppOptions = {}) {
     if (stopping) return;
     stopping = true;
     rpcServer.close();
+    dashboard?.queue.stop();
     dashboard?.server.close();
     await Promise.all([browser.close(), xBrowser.close()]);
     await scheduler.stop();

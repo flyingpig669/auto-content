@@ -24,6 +24,8 @@ function formatDuration(start, end) {
 export function mountQueue({ api, byId, message, action, onStatusChanged }) {
   const list = byId('queue-list');
   const feedback = byId('queue-feedback');
+  const verificationBanner = byId('queue-verification');
+  const pauseButton = byId('queue-pause');
   const retrySelect = byId('queue-max-retries');
   const dock = byId('queue-dock');
   const dockDot = byId('queue-dock-dot');
@@ -50,8 +52,28 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
 
   function renderRibbonAndDock() {
     const { counts, items } = snapshot;
+    const verification = items.find(item => item.verificationMessage);
+    if (verificationBanner) {
+      verificationBanner.hidden = !verification;
+      const currentId = verification?.id ?? '';
+      if (verificationBanner.dataset.task !== currentId) {
+        verificationBanner.dataset.task = currentId;
+        verificationBanner.replaceChildren();
+        if (verification) {
+          verificationBanner.append(el('strong', '发布已暂停 · 等待人工验证'));
+          const account = verification.verificationAccount || verification.account;
+          verificationBanner.append(el('div', account ? `账号 ${account} · ${verification.verificationMessage}` : verification.verificationMessage));
+          const link = el('a', '查看发布队列');
+          link.href = '#publish-queue';
+          verificationBanner.append(link);
+        }
+      }
+    }
     if (ribbonText && ribbonDot) {
-      if (counts.active > 0) {
+      if (snapshot.config?.paused) {
+        ribbonDot.dataset.state = 'active';
+        ribbonText.textContent = '全部暂停';
+      } else if (counts.active > 0) {
         ribbonDot.dataset.state = 'active';
         ribbonText.textContent = counts.queued > 0
           ? `${counts.running} 运行 / ${counts.queued} 排队`
@@ -119,7 +141,12 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
       const card = el('article', undefined, 'panel result-card');
       const head = el('header');
       const left = el('div', undefined, 'badge-row');
-      const statusBadge = el('span', statusLabels[item.status] ?? item.status, 'tag-badge');
+      const held = item.paused || snapshot.config?.paused;
+      const status = item.requiresReview ? '待人工核对'
+        : item.waitingForResume || (held && item.status === 'queued') ? '已暂停'
+          : held && item.status === 'running' ? '暂停已请求'
+            : statusLabels[item.status] ?? item.status;
+      const statusBadge = el('span', status, 'tag-badge');
       statusBadge.dataset.tone = item.status === 'completed'
         ? 'ok'
         : item.status === 'failed' || item.status === 'cancelled'
@@ -151,7 +178,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
       card.append(track);
 
       const detailParts = [
-        item.stage,
+        item.verificationMessage || item.stage,
         item.startedAt ? `耗时 ${formatDuration(item.startedAt, item.finishedAt)}` : '',
         item.musicLabel || '',
       ].filter(Boolean);
@@ -169,7 +196,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
       if (item.workUrl) {
         const link = externalLink('查看抖音作品', item.workUrl, douyinHosts);
         if (link) actions.append(link);
-      } else if (item.submissionId && item.status === 'completed') {
+      } else if (item.submissionId && (item.status === 'completed' || item.requiresReview)) {
         actions.append(button('回查作品链接', () => action(actions, rowFeedback, async () => {
           const job = await api('/api/douyin/job', { submissionId: item.submissionId, refresh: true });
           const url = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : '');
@@ -181,6 +208,13 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
           return { message: job.message || `当前状态：${job.state}，平台暂未生成链接。` };
         }), 'secondary'));
       }
+      if (['queued', 'running'].includes(item.status)) {
+        actions.append(button(item.verificationMessage ? '已完成验证，恢复任务' : item.paused ? '恢复任务' : '暂停任务', () => action(actions, rowFeedback, async () => {
+          const res = await api('/api/queue/pause', { id: item.id, paused: !item.paused });
+          applySnapshot(res.queue);
+          return { message: item.paused ? '已请求恢复任务。' : '已请求暂停任务。' };
+        }), 'secondary'));
+      }
       if (item.status === 'queued') {
         actions.append(button('取消排队', () => action(actions, rowFeedback, async () => {
           const res = await api('/api/queue/cancel', { id: item.id });
@@ -188,7 +222,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
           return { message: '已取消排队。' };
         }), 'danger'));
       }
-      if (item.status === 'failed' || item.status === 'cancelled') {
+      if (!item.requiresReview && item.kind !== 'automation_run' && (item.status === 'failed' || item.status === 'cancelled')) {
         actions.append(button('重试任务', () => action(actions, rowFeedback, async () => {
           const res = await api('/api/queue/retry', { id: item.id });
           applySnapshot(res.queue);
@@ -217,6 +251,10 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
     if (!next) return;
     const prevActive = lastActiveCount;
     snapshot = next;
+    if (pauseButton) {
+      pauseButton.textContent = next.config?.paused ? '恢复全部' : '暂停全部';
+      pauseButton.setAttribute('aria-pressed', String(Boolean(next.config?.paused)));
+    }
     lastActiveCount = next.counts?.active ?? 0;
     if (retrySelect && typeof next.config?.maxAutoRetries === 'number' && document.activeElement !== retrySelect) {
       const val = String(next.config.maxAutoRetries);
@@ -245,6 +283,13 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
     applySnapshot(res.queue);
     return res;
   }
+
+  pauseButton?.addEventListener('click', () => action(pauseButton.parentElement, feedback, async () => {
+    const paused = !snapshot.config?.paused;
+    const res = await api('/api/queue/pause', { paused });
+    applySnapshot(res.queue);
+    return { message: paused ? '暂停已请求。执行中任务会在下一个可暂停节点等待。' : '已恢复队列。单独暂停的任务仍需单独恢复。' };
+  }));
 
   retrySelect?.addEventListener('change', () => action(retrySelect.parentElement, feedback, async () => {
     const maxAutoRetries = Math.max(0, Math.min(5, Number(retrySelect.value) || 0));

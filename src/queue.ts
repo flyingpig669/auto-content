@@ -9,6 +9,7 @@ export type QueueTaskKind = 'archive_publish' | 'direct_publish' | 'automation_r
 
 export const queueConfigSchema = z.strictObject({
   maxAutoRetries: z.number().int().min(0).max(5).default(2),
+  paused: z.boolean().default(false),
   retryDelayMs: z.number().int().min(20).max(60_000).default(4000),
 });
 export type QueueConfig = z.infer<typeof queueConfigSchema>;
@@ -21,6 +22,7 @@ export type QueueTaskResult = {
   submissionId?: string | null;
   message?: string;
   failed?: boolean;
+  requiresReview?: boolean;
 };
 
 export type QueueTask = {
@@ -43,9 +45,17 @@ export type QueueTask = {
   submissionId?: string;
   message?: string;
   error?: string;
+  paused?: boolean;
+  waitingForResume?: boolean;
+  verificationMessage?: string;
+  verificationAccount?: string;
+  requiresReview?: boolean;
 };
 
+export type PublishCheckpoint = (verificationMessage?: string, account?: string) => Promise<void>;
+
 export type QueueContext = {
+  checkpoint: PublishCheckpoint;
   setStage: (stage: string, progress?: number) => void;
 };
 
@@ -60,6 +70,8 @@ export class PublishQueue {
   private readonly configFile: string | null;
   private config: QueueConfig;
   private draining = false;
+  private stopped = false;
+  private readonly pauseWaiters = new Set<() => void>();
 
   constructor(options?: { root?: string; maxAutoRetries?: number; retryDelayMs?: number }) {
     this.configFile = options?.root ? join(options.root, 'queue-config.json') : null;
@@ -78,6 +90,7 @@ export class PublishQueue {
       }
     }
     return queueConfigSchema.parse({
+      paused: fromDisk.paused ?? false,
       maxAutoRetries: overrides?.maxAutoRetries ?? fromDisk.maxAutoRetries ?? 2,
       retryDelayMs: overrides?.retryDelayMs ?? fromDisk.retryDelayMs ?? 4000,
     });
@@ -88,17 +101,59 @@ export class PublishQueue {
   }
 
   updateConfig(patch: Partial<QueueConfig>): QueueConfig {
-    this.config = queueConfigSchema.parse({ ...this.config, ...patch });
+    const next = queueConfigSchema.parse({ ...this.config, ...patch });
     if (this.configFile) {
       const tmp = `${this.configFile}.${randomUUID()}.tmp`;
       try {
-        writeFileSync(tmp, JSON.stringify(this.config, null, 2), { mode: 0o600, flag: 'wx' });
+        writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' });
         renameSync(tmp, this.configFile);
       } finally {
         rmSync(tmp, { force: true });
       }
     }
+    this.config = next;
+    this.wake();
     return this.getConfig();
+  }
+
+  setPaused(paused: boolean, id?: string) {
+    if (!id) {
+      this.updateConfig({ paused });
+      return;
+    }
+    const entry = this.entries.find(e => e.task.id === id);
+    if (!entry || !['queued', 'running'].includes(entry.task.status)) {
+      throw new UserAction('仅可暂停或恢复排队中、执行中的任务。');
+    }
+    entry.task.paused = paused;
+    this.wake();
+  }
+
+  stop() {
+    this.stopped = true;
+    this.wake();
+  }
+
+  private wake() {
+    for (const resolve of this.pauseWaiters) resolve();
+    this.pauseWaiters.clear();
+    void this.drain();
+  }
+
+  private async checkpoint(task: QueueTask, verificationMessage?: string, account?: string) {
+    if (verificationMessage && !this.stopped) {
+      task.paused = true;
+      task.verificationMessage = verificationMessage;
+      task.verificationAccount = account;
+    }
+    while (!this.stopped && (this.config.paused || task.paused)) {
+      task.waitingForResume = true;
+      await new Promise<void>(resolve => this.pauseWaiters.add(resolve));
+    }
+    task.waitingForResume = false;
+    task.verificationMessage = undefined;
+    task.verificationAccount = undefined;
+    if (this.stopped) throw new UserAction('本机服务正在退出。');
   }
 
   enqueue(
@@ -164,12 +219,14 @@ export class PublishQueue {
     this.entries.unshift(entry);
     this.trim();
     const ctx: QueueContext = {
+      checkpoint: (message, account) => this.checkpoint(task, message, account),
       setStage: (stage, progress) => {
         task.stage = stage;
         if (typeof progress === 'number') task.progress = Math.max(0, Math.min(100, Math.round(progress)));
       },
     };
     try {
+      await ctx.checkpoint();
       const { value, summary } = await work(ctx);
       task.finishedAt = Date.now();
       task.progress = 100;
@@ -178,6 +235,7 @@ export class PublishQueue {
       if (summary?.musicLabel) task.musicLabel = summary.musicLabel;
       if (summary?.workUrl) task.workUrl = summary.workUrl;
       if (summary?.submissionId) task.submissionId = summary.submissionId;
+      task.requiresReview = summary?.requiresReview;
       if (summary?.failed) {
         task.status = 'failed';
         task.stage = '执行失败';
@@ -209,14 +267,14 @@ export class PublishQueue {
   }
 
   private async drain() {
-    if (this.draining) return;
+    if (this.stopped || this.draining || this.config.paused) return;
     this.draining = true;
     try {
-      while (true) {
+      while (!this.stopped && !this.config.paused) {
         // FIFO: 从尾部找最早进入队列的 queued 任务
         let next: QueueEntry | undefined;
         for (let i = this.entries.length - 1; i >= 0; i--) {
-          if (this.entries[i]!.task.status === 'queued') {
+          if (this.entries[i]!.task.status === 'queued' && !this.entries[i]!.task.paused) {
             next = this.entries[i];
             break;
           }
@@ -229,6 +287,7 @@ export class PublishQueue {
         task.message = undefined;
 
         const ctx: QueueContext = {
+          checkpoint: (message, account) => this.checkpoint(task, message, account),
           setStage: (stage, progress) => {
             const prefix = task.maxAttempts > 1 && task.attempts > 1 ? `[第 ${task.attempts}/${task.maxAttempts} 次] ` : '';
             task.stage = `${prefix}${stage}`;
@@ -246,12 +305,14 @@ export class PublishQueue {
 
           let errMsg: string | null = null;
           try {
+            if (this.stopped || this.config.paused || task.paused) await ctx.checkpoint();
             const result = await executor(ctx);
             if (result.title) task.title = result.title;
             if (result.imageSummary) task.imageSummary = result.imageSummary;
             if (result.musicLabel) task.musicLabel = result.musicLabel;
             if (result.workUrl) task.workUrl = result.workUrl;
             if (result.submissionId) task.submissionId = result.submissionId;
+            task.requiresReview = result.requiresReview;
             if (result.failed) {
               errMsg = result.message || '任务执行失败。';
             } else {
@@ -268,7 +329,7 @@ export class PublishQueue {
               : (error instanceof Error ? error.message.slice(0, 240) : '任务执行失败。');
           }
 
-          if (task.attempts < task.maxAttempts) {
+          if (!this.stopped && !task.requiresReview && task.attempts < task.maxAttempts) {
             const delayMs = this.config.retryDelayMs;
             const sec = Math.max(1, Math.round(delayMs / 1000));
             task.error = errMsg ?? '任务执行失败。';
@@ -280,7 +341,7 @@ export class PublishQueue {
 
           task.finishedAt = Date.now();
           task.status = 'failed';
-          task.stage = task.maxAttempts > 1
+          task.stage = task.requiresReview ? '待人工核对' : task.attempts > 1
             ? `执行失败（已自动尝试 ${task.attempts}/${task.maxAttempts} 次）`
             : '执行失败';
           task.progress = 100;
@@ -308,6 +369,10 @@ export class PublishQueue {
   retry(id: string): QueueTask {
     const entry = this.entries.find(e => e.task.id === id);
     if (!entry) throw new UserAction('找不到该队列任务。');
+    if (entry.task.maxAttempts === 1 && entry.task.kind === 'automation_run') {
+      throw new UserAction('请核对流水线明细后，再手动发起一轮。');
+    }
+    if (entry.task.requiresReview) throw new UserAction('请先回查原发布记录，避免重复提交。');
     if (entry.task.status !== 'failed' && entry.task.status !== 'cancelled') {
       throw new UserAction('仅支持重试已失败或已取消的任务。');
     }

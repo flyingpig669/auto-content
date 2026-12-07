@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Agent } from '../dist/agent.js';
 import { Store } from '../dist/store.js';
-import { tools } from '../dist/model.js';
+import { tools, VerificationRequired } from '../dist/model.js';
 
 const epoch = Date.parse('2026-12-06T05:00:00Z');
 const article = {kind:'article', title:'冬天在上海', body:'正文示例', images:[], topics:[], visibility:'public'};
@@ -32,6 +32,7 @@ async function fixture(t) {
       state.clicks++;
       if (state.outcome === 'before-result') throw Error('network error');
       state.rows.unshift(work(String(10000+state.clicks), content.title, scheduledAt ? 'scheduled' : 'reviewing', scheduledAt));
+      if (state.outcome === 'verify-after-click') throw new VerificationRequired();
       if (state.outcome === 'after-result') throw Error('network error');
       return '提交成功';
     },
@@ -152,4 +153,38 @@ test('确认后检测素材被修改、账号切换及跨账号草稿访问', as
   await assert.rejects(agent.douyin_save_draft({account:'other', draftId:next.draft.id, content:article}), /归属不符/);
   assert.equal((await agent.douyin_submit(next)).state,'failed');
   assert.equal(state.clicks, 0);
+});
+
+test('提交后遇到人工验证，恢复时只回查原作品', async t => {
+  const { agent, state } = await fixture(t);
+  state.outcome = 'verify-after-click';
+  const { submissionId } = await prepared(agent);
+  let entered;
+  const verification = new Promise(resolve => { entered = resolve; });
+  let resume;
+  const resumed = new Promise(resolve => { resume = resolve; });
+  const publishing = agent.douyin_submit({ submissionId }, (message, account) => {
+    if (!message) return Promise.resolve();
+    entered({ message, account });
+    return resumed;
+  });
+  assert.deepEqual(await verification, { message: new VerificationRequired().message, account: 'main' });
+  assert.equal(state.clicks, 1);
+  resume();
+  assert.equal((await publishing).state, 'reviewing');
+  assert.equal(state.clicks, 1);
+});
+
+test('未知发布故障向模型提交诊断类型，并在错误里显示建议', async t => {
+  const { createPublishDiagnosis } = await import('../dist/publish-diagnosis.js');
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    const request = JSON.parse(body);
+    assert.deepEqual(JSON.parse(request.messages[1].content), { stage: '提交前检查', reason: '页面控件异常' });
+    return new Response(JSON.stringify({ choices: [{ message: { content: '请检查发布控件是否可见。' } }] }));
+  });
+  const diagnose = createPublishDiagnosis(() => ({
+    provider: 'llm', llmBaseUrl: 'https://example.test/v1', llmApiKey: 'test-key', llmModel: 'test-model',
+  }));
+  assert.match(await diagnose('提交前检查', '页面控件异常'), /检查发布控件/);
+  assert.equal(fetch.mock.callCount(), 1);
 });
