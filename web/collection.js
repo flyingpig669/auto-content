@@ -154,6 +154,82 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     topicsInput.maxLength = 400;
     topicsInput.value = (item.topics ?? []).join('，');
 
+    const aiActions = el('div', undefined, 'actions');
+    const aiPreview = el('section', undefined, 'stack');
+    aiPreview.hidden = true;
+    const editorialFields = [
+      { label: '作品标题', key: 'title', input: titleInput },
+      { label: '作品正文', key: 'body', input: bodyInput },
+      { label: '发布话题', key: 'topics', input: topicsInput },
+    ];
+
+    function suggestEdits(mode) {
+      void action(form, info, async () => {
+        const snapshot = editorialFields.map(field => ({ ...field, original: field.input.value }));
+        const fields = snapshot.filter(field => mode === 'fill' ? !field.original.trim()
+          : mode === 'polish' ? field.key === 'body' : field.key !== 'body');
+        if (!fields.length) throw new Error('标题、正文和话题都已填写。可使用 AI 润色或生成新的标题与话题。');
+        const source = bodyInput.value.trim() || (mode !== 'polish' ? item.body.trim() : '');
+        const title = titleInput.value.trim() || item.title.trim();
+        if (!source && (mode === 'polish' || !title)) throw new Error('请先填入一些正文或标题，供 AI 参考。');
+        aiPreview.replaceChildren();
+        aiPreview.hidden = true;
+        message(info, '正在生成 AI 建议…');
+        const draft = await api('/api/blogs/generate', {
+          style: 'collection_edit',
+          existingMarkdown: source || title,
+          prompt: [
+            title ? `参考标题：${title}` : '',
+            mode === 'polish' ? '润色现有正文，保持原有长度和段落顺序。'
+              : '从原稿提炼标题与话题，正文只能使用原稿中已有的信息。',
+          ].filter(Boolean).join('\n'),
+        });
+        if (!dialog.open || !form.isConnected) return { message: '' };
+        const suggestions = {
+          title: truncateUtf16(draft.title || '', 20),
+          body: draft.markdown || '',
+          topics: (draft.topics ?? []).join('，'),
+        };
+        const changes = fields.filter(field => suggestions[field.key] && suggestions[field.key] !== field.original);
+        if (!changes.length) return { message: 'AI 没有建议改动。' };
+        aiPreview.append(el('h3', 'AI 建议预览'));
+        for (const field of changes) {
+          const label = el('label', field.label);
+          const example = el('textarea');
+          example.value = suggestions[field.key];
+          example.readOnly = true;
+          example.rows = field.key === 'body' ? 5 : 1;
+          label.append(example);
+          aiPreview.append(label);
+        }
+        const controls = el('div', undefined, 'actions');
+        const closePreview = () => { aiPreview.hidden = true; aiPreview.replaceChildren(); };
+        controls.append(button('应用 AI 建议', () => {
+          if (snapshot.some(field => field.input.value !== field.original)) {
+            closePreview();
+            message(info, '文案已经变更。请基于当前版本重新生成 AI 建议。', true);
+            return;
+          }
+          for (const field of changes) field.input.value = suggestions[field.key];
+          syncCounter();
+          closePreview();
+          message(info, '已应用 AI 建议。请核对后保存。');
+        }, 'primary'), button('保留当前内容', () => {
+          closePreview();
+          message(info, '');
+        }));
+        aiPreview.append(controls);
+        aiPreview.hidden = false;
+        return { message: '请预览 AI 建议并选择是否应用。' };
+      });
+    }
+
+    aiActions.append(
+      button('AI 填充空白字段', () => suggestEdits('fill'), 'secondary'),
+      button('AI 润色正文', () => suggestEdits('polish'), 'secondary'),
+      button('AI 生成标题与话题', () => suggestEdits('metadata'), 'secondary'),
+    );
+
     const tagsLabel = el('label', '内部管理标签（逗号分隔）');
     tagsLabel.htmlFor = 'col-edit-tags';
     const tagsInput = el('input');
@@ -250,7 +326,7 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     saveAndStage.dataset.commit = '';
     footerActions.append(saveOnly, saveAndStage);
 
-    form.append(titleHead, titleInput, bodyLabel, bodyInput, topicsLabel, topicsInput, tagsLabel, tagsInput, imgHeader, sorter, footerActions);
+    form.append(titleHead, titleInput, bodyLabel, bodyInput, topicsLabel, topicsInput, aiActions, aiPreview, tagsLabel, tagsInput, imgHeader, sorter, footerActions);
     form.addEventListener('submit', event => {
       event.preventDefault();
       const pushToStaging = event.submitter?.value === 'stage';

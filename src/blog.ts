@@ -50,7 +50,7 @@ export const blogAutofillSchema = z.strictObject({
   authorName: z.string().trim().max(40).optional().default('PhyAI'),
 });
 
-export const blogGenerateStyleSchema = z.enum(['sharp_black', 'points_black', 'quantum_deep', 'rewrite', 'polish']);
+export const blogGenerateStyleSchema = z.enum(['sharp_black', 'points_black', 'quantum_deep', 'rewrite', 'polish', 'collection_edit']);
 export type BlogGenerateStyle = z.infer<typeof blogGenerateStyleSchema>;
 
 export const blogGenerateSchema = z.strictObject({
@@ -250,10 +250,11 @@ export async function generateBlogDraft(params: {
     points_black: '风格要求：抖音「极简纯黑白字」深度观点三点体。写出 3 条层层递进的核心观点，严格以 "1) "、"2) "、"3) " 开头各占一段（总计 260~340 中文字），逻辑锋利、基于事实与工程视角，适合单张 9:16 竖屏从上到下充实呈现。严禁官话套话。subtitle 必须为空字符串 ""。',
     quantum_deep: `风格要求：${author} 硬核科技专栏多页图文（Markdown）。包含 3~4 个 "## 01 · ..." 小标题、1 条 "> " 金句引用、精炼的 "- " 要点列表，并在合适位置插入一次 "---page---" 分成 2 页，结尾附一句 ${author} 观察结语。总计 380~600 字，提供简短有力的 subtitle（不超过 28 字）。`,
     polish: '仅润色用户给出的 Markdown 正文。改善措辞、标点和段落衔接，保留原意、事实、语气、长度和原语言。保留标题层级、列表、引用、链接、代码块和 ---page--- 分页符。不要虚构数据、加营销话术或省略段落。按原文完整返回润色结果。',
+    collection_edit: '根据给出的原稿编辑抖音图文。提供准确简洁的标题、可直接粘贴的纯文本正文和切题的话题词。保留事实、数字、时间、人物、归属和原意，不编造来源或添加未经证实的观点。正文使用自然段落，保留必要链接，不使用 Markdown 标题或装饰符号。',
     rewrite: '风格要求：保留用户已有草稿的核心观点和事实，将其改写得更有网感、节奏更利落、钩子更强，去除翻译腔和冗余词，分段清晰，适合发抖音图文。若偏短评则保持口语分段，若偏多条观点则整理成清晰的 1) 2) 3) 结构。',
   };
 
-  const editing = params.style === 'rewrite' || params.style === 'polish';
+  const editing = params.style === 'rewrite' || params.style === 'polish' || params.style === 'collection_edit';
   const original = params.existingMarkdown?.trim();
   if (editing && !original) {
     throw new UserAction('请先在正文框输入要润色改写的草稿内容。');
@@ -262,7 +263,7 @@ export async function generateBlogDraft(params: {
   const userParts: string[] = [];
   if (params.prompt?.trim()) userParts.push(`用户主题 / 要求：\n${params.prompt.trim()}`);
   if (editing && original) {
-    const source = params.style === 'polish' ? original : original.slice(0, 6000);
+    const source = params.style === 'rewrite' ? original.slice(0, 6000) : original;
     userParts.push(`待编辑的 Markdown 原文：\n${source}`);
   }
   if (params.trendHints?.length) {
@@ -277,7 +278,7 @@ export async function generateBlogDraft(params: {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${llmApiKey}` },
     body: JSON.stringify({
       model: llmModel,
-      temperature: params.style === 'polish' ? 0.25 : 0.75,
+      temperature: editing && params.style !== 'rewrite' ? 0.25 : 0.75,
       messages: [
         {
           role: 'system',
@@ -309,7 +310,10 @@ export async function generateBlogDraft(params: {
 
   const markdown = typeof parsed.markdown === 'string' ? parsed.markdown.trim() : '';
   if (!markdown) throw new UserAction('大模型未生成正文内容，请重试一次。');
-  if (params.style === 'polish' && markdown.length > 40_000) throw new UserAction('润色结果超过正文长度上限，请分段润色。');
+  const bodyLimit = params.style === 'collection_edit' ? 20_000 : 40_000;
+  if (editing && params.style !== 'rewrite' && markdown.length > bodyLimit) {
+    throw new UserAction('润色结果超过正文长度上限，请分段润色。');
+  }
 
   const recommendedTheme: BlogTheme = isQuantum ? 'quantum' : 'pure_black';
   const recommendedAspect: BlogAspect = isQuantum ? '3:4' : '9:16';
