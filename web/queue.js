@@ -5,6 +5,7 @@ const kindLabels = {
   archive_publish: '素材一键发布',
   direct_publish: '草稿直发',
   automation_run: '全自动流水线',
+  douyin_comment_reply: '抖音评论回复',
 };
 const statusLabels = {
   queued: '排队中',
@@ -222,7 +223,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
           return { message: '已取消排队。' };
         }), 'danger'));
       }
-      if (!item.requiresReview && item.kind !== 'automation_run' && (item.status === 'failed' || item.status === 'cancelled')) {
+      if (!item.requiresReview && !['automation_run', 'douyin_comment_reply'].includes(item.kind) && (item.status === 'failed' || item.status === 'cancelled')) {
         actions.append(button('重试任务', () => action(actions, rowFeedback, async () => {
           const res = await api('/api/queue/retry', { id: item.id });
           applySnapshot(res.queue);

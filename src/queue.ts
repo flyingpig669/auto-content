@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { UserAction } from './model.js';
 
 export type QueueTaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type QueueTaskKind = 'archive_publish' | 'direct_publish' | 'automation_run';
+export type QueueTaskKind = 'archive_publish' | 'direct_publish' | 'automation_run' | 'douyin_comment_reply';
 
 export const queueConfigSchema = z.strictObject({
   maxAutoRetries: z.number().int().min(0).max(5).default(2),
@@ -369,6 +369,7 @@ export class PublishQueue {
   retry(id: string): QueueTask {
     const entry = this.entries.find(e => e.task.id === id);
     if (!entry) throw new UserAction('找不到该队列任务。');
+    if (entry.task.kind === 'douyin_comment_reply') throw new UserAction('请在评论工作台重新抽取并发送。');
     if (entry.task.maxAttempts === 1 && entry.task.kind === 'automation_run') {
       throw new UserAction('请核对流水线明细后，再手动发起一轮。');
     }

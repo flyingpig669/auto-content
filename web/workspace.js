@@ -2,6 +2,7 @@ import { mountArchives } from './archive.js';
 import { mountAutomation } from './automation.js';
 import { mountBlogStudio } from './blog.js';
 import { mountCollection } from './collection.js';
+import { mountComments } from './comments.js';
 import { mountDiscovery } from './discovery.js';
 import { mountMusicLibrary } from './music.js';
 import { mountPublisher } from './publisher.js';
@@ -10,6 +11,7 @@ import { mountQueue } from './queue.js';
 export function mountWorkspace(ui) {
   const queue=mountQueue(ui);
   const sharedUi={...ui,queue};
+  const comments=mountComments(sharedUi);
   const publisher=mountPublisher(sharedUi);
   const automation=mountAutomation(sharedUi);
   const music=mountMusicLibrary(sharedUi);
@@ -67,6 +69,7 @@ export function mountWorkspace(ui) {
   renderRoute();
   return {
     setAccounts(accounts) {
+      comments.setAccounts(accounts);
       let changed=false;
       for(const select of document.querySelectorAll('[data-douyin-accounts]')) {
         const current=select.value;

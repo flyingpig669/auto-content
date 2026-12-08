@@ -1,4 +1,6 @@
 import type { BrowserAdapter } from './browser.js';
+import { CommentSendUncertain } from './comment-replies.js';
+import type { CommentWork, DouyinComment } from './comment-replies.js';
 import { importContent, verifyContent } from './assets.js';
 import { beijing, LATE_MS, UserAction, VerificationRequired } from './model.js';
 import type { Content, Input, Job, Publish, ScheduleChange, Work } from './model.js';
@@ -81,6 +83,43 @@ export class Agent {
     });
   }
   douyin_accounts() { return this.store.accounts(); }
+
+  douyin_comment_works(account: string) {
+    return this.serial(account, () => {
+      if (!this.browser.commentWorks) throw new UserAction('当前浏览器不支持抖音评论管理。');
+      return this.browser.commentWorks(account, this.identity(account));
+    });
+  }
+
+  douyin_comment_candidates(account: string, handle: string, work: CommentWork) {
+    return this.serial(account, async () => {
+      if (!this.browser.commentCandidates) throw new UserAction('当前浏览器不支持抖音评论管理。');
+      if (this.identity(account) !== handle) throw new UserAction('抖音账号绑定已改变，请重新选择。');
+      const comments = await this.browser.commentCandidates(account, handle, work);
+      return comments.filter(comment => !this.store.hasCommentReply(handle, comment.key));
+    });
+  }
+
+  douyin_comment_reply(account: string, handle: string, work: CommentWork, item: DouyinComment, reply: string, ready: () => Promise<void>) {
+    return this.serial(account, async () => {
+      if (!this.browser.sendCommentReply) throw new UserAction('当前浏览器不支持抖音评论回复。');
+      if (this.identity(account) !== handle) throw new UserAction('抖音账号绑定已改变，请重新选择。');
+      if (this.store.hasCommentReply(handle, item.key)) return false;
+      let claimed = false;
+      try {
+        const sent = await this.browser.sendCommentReply(account, handle, work, item, reply, ready, () => {
+          claimed = this.store.claimCommentReply(handle, item.key);
+          return claimed;
+        });
+        if (sent) this.store.confirmCommentReply(handle, item.key);
+        return sent;
+      } catch (error) {
+        if (claimed) throw new CommentSendUncertain('平台未确认发送结果，请先到创作者中心核对本条回复。',
+          error instanceof VerificationRequired ? error.message : undefined);
+        throw error;
+      }
+    });
+  }
 
   douyin_history_musics({account}: {account: string}) {
     return this.serial(account, async () => {

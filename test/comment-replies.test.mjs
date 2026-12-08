@@ -1,0 +1,113 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { chromium } from 'playwright';
+import { startDashboard } from '../dist/dashboard.js';
+import { TrendSettings } from '../dist/trends/settings.js';
+import { Trends } from '../dist/trends/tools.js';
+import { openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from '../dist/browser/comments.js';
+import { VerificationRequired } from '../dist/model.js';
+
+test('评论工作台默认先确认，可切换直接发送，遇到验证码暂停并恢复', { timeout: 20_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'hub-comment-test-'));
+  const model = createServer((req, res) => {
+    res.writeHead(200, { 'content-type':'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '{"reply":"谢谢你的留言！"}' } }] }));
+  });
+  await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
+  const settings = new TrendSettings(root);
+  settings.saveTranslation({ llmApiKey: 'fake', llmBaseUrl: `http://127.0.0.1:${model.address().port}`, llmModel: 'fixture' });
+  const trends = new Trends(settings);
+  const works = [{ key: 'a'.repeat(64), title: '测试作品', publishedAt: '2026年12月08日 20:00', count: 2 }];
+  const comments = ['b', 'c'].map(letter => ({ key: letter.repeat(64), author: '观众', postedAt: '今天', text: `作品很好看 ${letter}` }));
+  const sent = [];
+  let challenge = false;
+  const agent = {
+    douyin_accounts: () => [{ name: 'main', handle: 'demo' }],
+    douyin_drafts: () => [],
+    douyin_comment_works: async () => works,
+    douyin_comment_candidates: async () => comments.filter(item => !sent.some(entry => entry.key === item.key)),
+    douyin_comment_reply: async (account, handle, work, item, reply, ready) => {
+      if (challenge) { challenge = false; throw new VerificationRequired(); }
+      await ready();
+      sent.push({ key: item.key, reply });
+      return true;
+    },
+  };
+  const dashboard = await startDashboard(agent, trends, 0);
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(async () => {
+    await browser.close();
+    await Promise.all([dashboard.server, model].map(server => new Promise(resolve => server.close(resolve))));
+    trends.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const page = await browser.newPage();
+  await page.goto(`${dashboard.url}/#comments`);
+  await page.getByRole('button', { name: '读取作品' }).click();
+  await page.getByLabel('作品', { exact: true }).selectOption(works[0].key);
+  await page.getByLabel('最多抽取几条').fill('1');
+  assert.equal(await page.getByLabel('发送前确认').isChecked(), true);
+  await page.getByRole('button', { name: '抽取并生成预览' }).click();
+  await page.getByLabel('回复内容').fill('人工修改后的回复');
+  assert.equal(sent.length, 0);
+  await page.getByRole('button', { name: '确认发送勾选的回复' }).click();
+  await page.waitForFunction(async () => (await fetch('/api/queue').then(r => r.json())).counts.completed === 1);
+  assert.equal(sent[0].reply, '人工修改后的回复');
+
+  challenge = true;
+  await page.getByLabel('发送前确认').uncheck();
+  await page.getByRole('button', { name: '开始自动回复' }).click();
+  const paused = await page.waitForFunction(async () => {
+    const { items } = await fetch('/api/queue').then(r => r.json());
+    return items.find(item => item.waitingForResume)?.id;
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(await page.getByRole('heading', { name: '回复预览' }).isVisible(), false);
+  dashboard.queue.setPaused(false, await paused.jsonValue());
+  await page.waitForFunction(async () => (await fetch('/api/queue').then(r => r.json())).counts.completed === 2);
+  assert.equal(sent[1].reply, '谢谢你的留言！');
+  assert.notEqual(sent[0].key, sent[1].key);
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+});
+
+test('创作者中心行内回复只能命中所选作品和评论，避开全局发送框', { timeout: 20_000 }, async t => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <button onclick="picker.hidden=false">选择作品</button>
+    <div role="dialog" id="picker" hidden>
+      <div class="creator-unified-work" data-work-variant="picker" onclick="picker.hidden=true;panel.hidden=false">
+        <div class="creator-unified-work-heading">测试作品</div><div class="creator-unified-work-meta">发布于 2026年12月08日 20:00</div>
+      </div>
+    </div>
+    <div role="tabpanel" id="panel" hidden>
+      <div contenteditable="true"></div><button onclick="globalThis.sentTo='global'">发送</button>
+      <button onclick="options.hidden=false" id="filter">全部评论</button>
+      <div id="options" hidden><div role="option" onclick="filter.innerText=this.innerText;options.hidden=true">未回复</div></div>
+      <div><div>
+        <div class="username-user">观众</div><div class="time-ago">今天</div><div class="comment-content-text-main">测试评论</div>
+        <div class="operations-row"><button onclick="replyBox.hidden=false">回复</button></div>
+        <div class="reply-content-inline" id="replyBox" hidden>
+          <div contenteditable="true" id="draft"></div>
+          <button onclick="globalThis.sentTo=draft.textContent;notice.hidden=false">发送</button>
+        </div>
+      </div></div>
+      <div id="notice" hidden>回复成功</div>
+    </div>`);
+  const [work] = await readCommentWorks(page);
+  await page.locator('#picker').evaluate(node => { node.hidden = true; });
+  const panel = await openUnrepliedComments(page, work);
+  const [item] = await readCommentCandidates(panel, work);
+  const noop = async () => {};
+  assert.equal(await sendCommentOnPage(panel, work, { ...item, key: 'unknown' }, '草稿', noop, noop, () => assert.fail()), false);
+  let claimed = false;
+  assert.equal(await sendCommentOnPage(panel, work, item, '感谢支持！', noop, noop, () => { claimed = true; return true; }), true);
+  assert.equal(claimed, true);
+  assert.equal(await page.evaluate(() => globalThis.sentTo), '感谢支持！');
+});

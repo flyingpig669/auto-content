@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import type { Agent } from './agent.js';
@@ -12,6 +13,7 @@ import { registerArchiveRoutes } from './http/routes/archives.js';
 import { registerAutomationRoutes } from './http/routes/automation.js';
 import { registerBlogRoutes } from './http/routes/blog.js';
 import { registerCollectionRoutes } from './http/routes/collection.js';
+import { registerCommentRoutes } from './http/routes/comments.js';
 import { registerDouyinRoutes } from './http/routes/douyin.js';
 import { registerHealthRoutes } from './http/routes/health.js';
 import { registerMusicRoutes } from './http/routes/music.js';
@@ -38,14 +40,23 @@ const resources = new Map([
   ['/music.js', ['music.js', 'text/javascript; charset=utf-8']],
   ['/blog.js', ['blog.js', 'text/javascript; charset=utf-8']],
   ['/collection.js', ['collection.js', 'text/javascript; charset=utf-8']],
+  ['/comments.js', ['comments.js', 'text/javascript; charset=utf-8']],
   ['/chrome-x.js', ['chrome-x.js', 'text/javascript; charset=utf-8']],
   ['/assets/phyai-logo.jpg', ['assets/phyai-logo.jpg', 'image/jpeg']],
 ] as const);
 
+async function loadWorkspaceResource(file: string, root: URL) {
+  const source = await readFile(new URL(file, root));
+  if (file !== 'index.html') return source;
+  const comments = await readFile(new URL('views/comments.html', root), 'utf8');
+  return Buffer.from(source.toString('utf8').replace('</main>', () => `${comments}\n  </main>`));
+}
+
 export type DashboardAgent = Pick<Agent,
   'douyin_accounts' | 'douyin_connect' | 'douyin_browser' | 'douyin_drafts' | 'douyin_save_draft' |
   'douyin_preview' | 'douyin_confirm' | 'douyin_submit' | 'douyin_works' | 'douyin_job' | 'douyin_schedule_change'> &
-  Partial<Pick<Agent, 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics'>>;
+  Partial<Pick<Agent, 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics' |
+  'douyin_comment_works' | 'douyin_comment_candidates' | 'douyin_comment_reply'>>;
 
 export type DashboardWorkspace = {
   xBrowser: Pick<XBrowser, 'open' | 'search' | 'status'> & Partial<Pick<XBrowser, 'capture'>>;
@@ -81,13 +92,14 @@ export async function startDashboard(
   app.use(errorHandler());
   app.use(localOriginGuard());
   for (const custom of workspace?.middlewares ?? []) app.use(custom);
-  app.use(await createStaticAssetsMiddleware(new URL('../web/', import.meta.url), resources, { dev }));
+  app.use(await createStaticAssetsMiddleware(new URL('../web/', import.meta.url), resources, { dev, load: loadWorkspaceResource }));
 
   let boundPort = port;
   registerHealthRoutes(app, { agent, trends, archives, automation, queue, musicLibrary, blogs, collection, startedAt, dev, getPort: () => boundPort });
   registerArchiveRoutes(app, { agent, archives, trends, automation, xBrowser: workspace?.xBrowser });
   registerAutomationRoutes(app, { automation, queue });
   registerDouyinRoutes(app, { agent, assets: workspace?.assets });
+  registerCommentRoutes(app, { agent, queue, settings: trends.settings });
   registerMusicRoutes(app, { musicLibrary, agent, automation });
   registerBlogRoutes(app, { blogs, agent, musicLibrary, automation, queue, trends, archives });
   registerCollectionRoutes(app, {

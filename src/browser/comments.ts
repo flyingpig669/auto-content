@@ -1,0 +1,145 @@
+import { createHash } from 'node:crypto';
+import type { Locator, Page, Request } from 'playwright';
+import type { CommentWork, DouyinComment } from '../comment-replies.js';
+import { UserAction } from '../model.js';
+
+export const commentPath = '/creator-micro/interactive/comment';
+const wait = 8_000;
+const menus = 'div[class*="operations-"]';
+const knownWorks = '.creator-unified-work[data-work-variant], li';
+const input = '[contenteditable="true"], textarea, input[type="text"]';
+const selector = (label: string) => ({ exact: true as const, name: label });
+
+function hash(parts: string[]) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+async function one(locator: Locator, reason: string) {
+  const visible = locator.filter({ visible: true });
+  await visible.first().waitFor({ timeout: wait }).catch(() => {});
+  if (await visible.count() !== 1) throw new UserAction(reason);
+  return visible;
+}
+
+async function workRows(page: Page) {
+  const pick = await one(page.getByText('选择作品', { exact: true }), '创作者中心未显示「选择作品」，请检查登录或验证码。');
+  await pick.click();
+  const dialog = await one(page.getByRole('dialog'), '无法定位抖音作品列表。');
+  const visible = dialog.locator(knownWorks).filter({ visible: true });
+  const empty = dialog.getByText(/^(暂无作品|暂无数据|无匹配作品)$/u).filter({ visible: true });
+  await visible.or(empty).first().waitFor({ timeout: wait }).catch(() => {});
+  if (!(await visible.count()) && !(await empty.count())) throw new UserAction('抖音作品列表尚未载入，请重新读取。');
+  const values = await visible.evaluateAll(elements => elements.map(element => {
+    const row = element as HTMLElement;
+    const lines = row.innerText.split('\n').map(line => line.trim()).filter(Boolean);
+    const date = row.querySelector('.creator-unified-work-meta')?.textContent?.trim() ?? lines.find(line => /^发布于/u.test(line)) ?? '';
+    const title = row.querySelector('.creator-unified-work-heading')?.textContent?.trim() ?? lines[0] ?? '';
+    return { title, publishedAt: date.replace(/^发布于\s*/u, '') };
+  }));
+  return values.flatMap((work, index) => work.title && work.publishedAt
+    ? [{ work: { ...work, key: hash([work.title, work.publishedAt]) }, row: visible.nth(index) }] : []);
+}
+
+export async function readCommentWorks(page: Page) {
+  const rows = await workRows(page);
+  const duplicates = new Set(rows.filter((row, i) => rows.some((other, j) => i !== j && other.work.key === row.work.key))
+    .map(row => row.work.key));
+  return rows.map(row => row.work).filter(work => !duplicates.has(work.key));
+}
+
+export async function openUnrepliedComments(page: Page, work: CommentWork) {
+  const matches = (await workRows(page)).filter(item => item.work.key === work.key);
+  if (matches.length !== 1) throw new UserAction('找不到唯一的目标作品，请刷新列表后重新选择。');
+  await matches[0]!.row.click();
+  const panel = await one(page.getByRole('tabpanel'), '找不到作品评论区。');
+  const all = await one(panel.getByText('全部评论', { exact: true }), '创作者中心未显示「全部评论」筛选。');
+  await all.click();
+  const option = await one(page.getByRole('option', selector('未回复')), '创作者中心未显示「未回复」筛选。');
+  if (new URL(page.url()).origin === 'https://creator.douyin.com') {
+    // 只观察平台因筛选动作发起的原生请求，避免在旧列表上生成或发送回复。
+    const requests = new Set<Request>();
+    const observe = (request: Request) => {
+      const url = new URL(request.url());
+      if (url.origin === 'https://creator.douyin.com' && /\/comment\/list\/select\/?$/u.test(url.pathname)) requests.add(request);
+    };
+    page.on('request', observe);
+    try {
+      const [response] = await Promise.all([
+        page.waitForResponse(response => requests.has(response.request()), { timeout: wait }).catch(() => null),
+        option.click(),
+      ]);
+      if (!response?.ok() || await response.finished()) throw new UserAction('无法核验抖音「未回复」列表加载结果。');
+    } finally {
+      page.off('request', observe);
+    }
+  } else {
+    await option.click();
+  }
+  const active = panel.getByText('未回复', { exact: true }).filter({ visible: true });
+  await one(active, '无法确认评论已切换到「未回复」。');
+  const rendered = panel.locator(menus).filter({ has: page.getByText('回复', { exact: true }) })
+    .or(panel.getByText(/^(暂无评论|暂无符合条件的评论|暂无更多评论|暂无数据|没有更多了|没有更多评论)$/u)).filter({ visible: true });
+  await rendered.first().waitFor({ timeout: wait }).catch(() => {});
+  if (!(await rendered.count())) throw new UserAction('抖音未回复评论列表尚未载入。');
+  return panel;
+}
+
+async function commentRows(panel: Locator, work: CommentWork) {
+  const operations = panel.locator(menus).filter({ has: panel.page().getByText('回复', { exact: true }) }).filter({ visible: true });
+  const data = await operations.evaluateAll(elements => elements.map(element => {
+    let row = element.parentElement;
+    for (let depth = 0; row && depth < 4; depth++, row = row.parentElement) {
+      const body = row.querySelector<HTMLElement>('[class*="comment-content-text-"], [data-comment-body]');
+      const author = row.querySelector<HTMLElement>('[class*="username-"], [data-comment-author]');
+      if (!body || !author) continue;
+      const time = row.querySelector<HTMLElement>('[class*="time-"], [data-comment-time]');
+      const emoji = Array.from(body.querySelectorAll<HTMLImageElement>('img[data-type][alt]'))
+        .map(image => image.alt.trim()).filter(alt => /^\[[^\]\r\n]{1,24}\]$/u.test(alt));
+      const inlineText = [body.innerText.trim(), ...emoji].filter(Boolean).join(' ');
+      if (!inlineText || !author.innerText.trim()) return null;
+      return { text: inlineText, author: author.innerText.trim(), postedAt: time?.innerText.trim() ?? '' };
+    }
+    return null;
+  }));
+  const rows = data.flatMap((item, index) => item ? [{
+    item: { ...item, key: hash([work.key, item.author, item.text]) }, operations: operations.nth(index),
+  }] : []);
+  const seen = new Map<string, number>();
+  for (const { item } of rows) seen.set(item.key, (seen.get(item.key) ?? 0) + 1);
+  return rows.filter(({ item }) => seen.get(item.key) === 1);
+}
+
+export async function readCommentCandidates(panel: Locator, work: CommentWork) {
+  return (await commentRows(panel, work)).map(({ item }) => item);
+}
+
+export async function sendCommentOnPage(panel: Locator, work: CommentWork, comment: DouyinComment, reply: string,
+  check: () => Promise<void>, ready: () => Promise<void>, claim: () => boolean) {
+  const page = panel.page();
+  const editor = panel.locator('[class*="reply-content-"], [data-comment-reply-editor]').filter({ visible: true });
+  const match = (await commentRows(panel, work)).find(row => row.item.key === comment.key);
+  if (!match) return false;
+  if (await editor.count()) throw new UserAction('评论区已有打开的回复框，请关闭后重新抽取。');
+  const trigger = await one(match.operations.getByText('回复', { exact: true }), '找不到目标评论的回复按钮。');
+  await trigger.click();
+  await check();
+  const field = await one(editor.locator(input), '无法定位目标评论的行内回复框。');
+  await field.fill(reply);
+  const send = await one(editor.getByRole('button', selector('发送')), '无法定位行内回复的发送按钮。');
+  await ready();
+  await check();
+  const actual = await field.evaluate(element => element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+    ? element.value : (element as HTMLElement).innerText);
+  if (actual.trim() !== reply) throw new UserAction('抖音未完整保留待发送回复。');
+  // Trial 定位和校验可点击性，只有记下本次提交后才进行真实点击。
+  await send.click({ trial: true });
+  if (!claim()) return false;
+  const receipt = page.getByText(/^(回复成功|评论回复成功|发送成功)$/u, { exact: true }).filter({ visible: true });
+  const [confirmed] = await Promise.all([
+    receipt.first().waitFor({ timeout: 5_000 }).then(() => true, () => false),
+    send.click(),
+  ]);
+  await check();
+  if (!confirmed) throw new UserAction('未看到抖音回复成功回执。');
+  return true;
+}

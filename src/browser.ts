@@ -8,6 +8,8 @@ import type { Content, Kind, ScheduleChange, Work } from './model.js';
 import { MusicSelector } from './browser/music.js';
 import type { HistoryMusicList } from './browser/music.js';
 import { douyinCaption } from './douyin-caption.js';
+import type { CommentWork, DouyinComment } from './comment-replies.js';
+import { commentPath, openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from './browser/comments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,6 +39,10 @@ export interface BrowserAdapter {
   works(account: string, identity: string, page?: number, kind?: Kind): Promise<Work[]>;
   historyMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
   favoriteMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
+  commentWorks?(account: string, identity: string): Promise<CommentWork[]>;
+  commentCandidates?(account: string, identity: string, work: CommentWork): Promise<DouyinComment[]>;
+  sendCommentReply?(account: string, identity: string, work: CommentWork, comment: DouyinComment,
+    reply: string, ready: () => Promise<void>, claim: () => boolean): Promise<boolean>;
   change(account: string, identity: string, target: Work, action: ScheduleChange['action'],
     beforeClick: () => void): Promise<string | undefined>;
 }
@@ -308,6 +314,35 @@ export class DouyinBrowser implements BrowserAdapter {
   private async verify(account: string, identity: string) {
     await this.session(account);
     if (await this.identity(account) !== identity) throw new UserAction(`当前浏览器登录的账号与已绑定抖音号 ${identity} 不符。`);
+  }
+  private async commentPage(account: string, identity: string) {
+    await this.verify(account, identity);
+    const { page } = await this.session(account);
+    await this.navigate(page, new URL(commentPath, this.origin).href);
+    return page;
+  }
+  private async inComments<T>(account: string, identity: string, run: (page: Page) => Promise<T>) {
+    const page = await this.commentPage(account, identity);
+    try { return await run(page); }
+    catch (error) {
+      await requireVerified(page);
+      throw error;
+    }
+  }
+  commentWorks(account: string, identity: string) {
+    return this.inComments(account, identity, readCommentWorks);
+  }
+  commentCandidates(account: string, identity: string, work: CommentWork) {
+    return this.inComments(account, identity, async page =>
+      readCommentCandidates(await openUnrepliedComments(page, work), work));
+  }
+  sendCommentReply(account: string, identity: string, work: CommentWork, comment: DouyinComment, reply: string,
+    ready: () => Promise<void>, claim: () => boolean) {
+    return this.inComments(account, identity, async page => {
+      const panel = await openUnrepliedComments(page, work);
+      const check = async () => { this.assertOrigin(page); await requireVerified(page); };
+      return sendCommentOnPage(panel, work, comment, reply, check, ready, claim);
+    });
   }
   private async openEditor(page: Page, kind: Kind) {
     await this.navigate(page, this.origin);

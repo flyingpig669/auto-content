@@ -64,14 +64,15 @@ export type StaticResourceTable = ReadonlyMap<string, readonly [file: string, co
 export async function createStaticAssetsMiddleware(
   webRoot: URL,
   resources: StaticResourceTable,
-  options: { dev?: boolean } = {},
+  options: { dev?: boolean; load?: (file: string, webRoot: URL) => Promise<Buffer> } = {},
 ): Promise<HttpMiddleware> {
+  const load = (file: string) => options.load ? options.load(file, webRoot) : readFile(new URL(file, webRoot));
   const cached = options.dev
     ? null
     : new Map(
       await Promise.all(
         [...resources].map(async ([routePath, [file, type]]) =>
-          [routePath, { type, content: await readFile(new URL(file, webRoot)) }] as const,
+          [routePath, { type, content: await load(file) }] as const,
         ),
       ),
     );
@@ -88,7 +89,7 @@ export async function createStaticAssetsMiddleware(
         const entry = resources.get(ctx.path);
         if (entry) {
           const [file, type] = entry;
-          const content = await readFile(new URL(file, webRoot));
+          const content = await load(file);
           ctx.send(200, type, content);
           return;
         }

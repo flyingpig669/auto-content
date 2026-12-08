@@ -26,6 +26,13 @@ export class Store {
       CREATE TABLE IF NOT EXISTS accounts (
         name TEXT PRIMARY KEY, handle TEXT UNIQUE
       );
+      CREATE TABLE IF NOT EXISTS douyin_comment_replies (
+        handle TEXT NOT NULL,
+        comment_key TEXT NOT NULL,
+        state TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (handle, comment_key)
+      );
       CREATE TABLE IF NOT EXISTS drafts (
         id TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES accounts(name),
         version INTEGER NOT NULL, content TEXT NOT NULL, updated_at INTEGER NOT NULL
@@ -68,6 +75,15 @@ export class Store {
   }
   accounts() {
     return this.db.prepare('SELECT name, handle FROM accounts ORDER BY name').all() as Account[];
+  }
+  hasCommentReply(handle: string, key: string) {
+    return Boolean(this.db.prepare('SELECT 1 FROM douyin_comment_replies WHERE handle=? AND comment_key=?').get(handle, key));
+  }
+  claimCommentReply(handle: string, key: string) {
+    return this.db.prepare("INSERT OR IGNORE INTO douyin_comment_replies VALUES (?, ?, 'pending', ?)").run(handle, key, this.now()).changes === 1;
+  }
+  confirmCommentReply(handle: string, key: string) {
+    this.db.prepare("UPDATE douyin_comment_replies SET state='sent', updated_at=? WHERE handle=? AND comment_key=?").run(this.now(), handle, key);
   }
   addAccount(name: string) {
     this.db.prepare('INSERT OR IGNORE INTO accounts(name) VALUES (?)').run(name);
