@@ -93,14 +93,16 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   const prompt = page.getByLabel('回复提示词');
   await preset.selectOption('tech');
   assert.match(await prompt.inputValue(), /只回应有依据/);
+  await preset.selectOption('discussion');
+  assert.match(await prompt.inputValue(), /具体观点[\s\S]*开放问题/);
   await prompt.fill('自定义：像在聊浏览器设置，直接说具体建议');
   await page.getByRole('button', { name: '恢复当前预设' }).click();
-  assert.match(await prompt.inputValue(), /只回应有依据/);
+  assert.match(await prompt.inputValue(), /用日常场景问一个开放问题/);
   await page.getByLabel('每个作品最多抽取几条').fill('1');
   assert.equal(await page.getByLabel('发送前确认').isChecked(), true);
   await page.getByRole('button', { name: '抽取并生成预览' }).click();
   await page.getByLabel('回复内容').waitFor();
-  assert.match(modelInputs[0].messages[0].content, /只回应有依据/);
+  assert.match(modelInputs[0].messages[0].content, /用日常场景问一个开放问题/);
   assert.equal(JSON.parse(modelInputs[0].messages[1].content).title, works[0].title);
   await prompt.fill('只描述一个我能直接验证的细节');
   await page.getByRole('button', { name: '重新生成' }).click();
