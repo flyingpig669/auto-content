@@ -485,7 +485,14 @@ export class DouyinBrowser implements BrowserAdapter {
       const description = douyinCaption(content.description ?? '');
       formSummary = separate ? content.title : [content.title, description].filter(Boolean).join('\n');
       const caption = separate ? description : formSummary;
-      if (caption) await fill(desc, caption);
+      if (caption) {
+        const usesAceLines = await desc.evaluate(element =>
+          element instanceof HTMLElement && element.isContentEditable
+          && element.matches('.zone-container, .editor-kit-container'));
+        // 抖音网页会在提交时把此编辑器的后续段落编码成「换行 + *」。
+        const editorText = usesAceLines ? caption.replace(/\n+/gu, '\u3000') : caption;
+        await fill(desc, editorText);
+      }
       await this.addTopics(page, content.topics, desc);
     }
     if (content.kind !== 'gallery' && content.cover) {

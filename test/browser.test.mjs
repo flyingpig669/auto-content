@@ -23,6 +23,7 @@ function editor(kind) {
   const asset = kind === 'video' ? '<input type="file" accept="video/mp4" required>'
     : kind === 'gallery' ? '<input type="file" accept="image/png" multiple required>' : '';
   const fields = kind === 'article' ? '<label>摘要<textarea></textarea></label><label>正文<textarea required></textarea></label>'
+    : kind === 'gallery' ? '<div class="zone-container" contenteditable="true" role="textbox" aria-label="作品描述"></div>'
     : '<label>作品描述<textarea></textarea></label>';
   const music = kind === 'gallery' ? `<button type="button" id="open-music">选择音乐</button>
     <input type="hidden" id="selected-music" value="">
@@ -68,9 +69,10 @@ function editor(kind) {
       e.preventDefault();
       const selected = document.querySelector('input[type=file]');
       const time = document.querySelector('#time')?.value || '';
+      const caption = document.querySelector('.zone-container');
       await fetch('/publish', {method:'POST', body:JSON.stringify({
         kind: ${JSON.stringify(kind)}, title: document.querySelector('#title').value,
-        text: [...document.querySelectorAll('textarea')].map(field => field.value),
+        text: caption ? [caption.innerText.split('\\n').join('\\n*')] : [...document.querySelectorAll('textarea')].map(field => field.value),
         assets: selected?.files.length || 0, time,
         music: document.querySelector('#selected-music')?.value || '',
         visibility: document.querySelector('input[name=visibility]:checked').value
@@ -150,7 +152,7 @@ test('Chrome 模拟创作者中心，真实执行三套上传、预览、提交�
   await Promise.all(assets.map(asset => writeFile(asset, 'fixture media')));
   const cases = [
     {content:{kind:'article',title:'测试文章',body:'第一段\n第二段',summary:'摘要样例',images:[],topics:[],visibility:'public'},time:null},
-    {content:{kind:'gallery',title:'测试图文',description:'图文正文',images:assets.slice(0,2),topics:[],visibility:'private',music:{mode:'recommended',onMissing:'fail'}},time:null},
+    {content:{kind:'gallery',title:'测试图文',description:'图文正文\n\n图文第二段\n*图文第三段 2*3',images:assets.slice(0,2),topics:[],visibility:'private',music:{mode:'recommended',onMissing:'fail'}},time:null},
     {content:{kind:'video',title:'测试视频',description:'视频正文',video:assets[2],topics:[],visibility:'public'},time:Date.parse('2026-12-06T22:30+08:00')},
   ];
   assert.equal(await browser.identity('main'),'owner1');
@@ -167,6 +169,8 @@ test('Chrome 模拟创作者中心，真实执行三套上传、预览、提交�
     assert.equal(releases.length, beforeCount + 1);
   }
   assert.deepEqual(releases.map(result => result.assets), [0,2,1]);
+  assert.deepEqual(releases[0].text,['摘要样例','第一段\n第二段']);
+  assert.deepEqual(releases[1].text,['图文正文　图文第二段　图文第三段 2*3']);
   assert.equal(releases[1].music, '赛博霓虹');
   const searchedMusic = await browser.prepare('main', 'owner1', {
     kind: 'gallery', title: '搜歌图文', description: '正文', images: assets.slice(0, 1), topics: [], visibility: 'private',
