@@ -15,7 +15,11 @@ import { VerificationRequired } from '../dist/model.js';
 
 test('评论工作台默认先确认，可切换直接发送，遇到验证码暂停并恢复', { timeout: 20_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'hub-comment-test-'));
-  const model = createServer((req, res) => {
+  const modelInputs = [];
+  const model = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    modelInputs.push(JSON.parse(Buffer.concat(chunks)));
     res.writeHead(200, { 'content-type':'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: '{"reply":"谢谢你的留言！"}' } }] }));
   });
@@ -23,11 +27,15 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   const settings = new TrendSettings(root);
   settings.saveTranslation({ llmApiKey: 'fake', llmBaseUrl: `http://127.0.0.1:${model.address().port}`, llmModel: 'fixture' });
   const trends = new Trends(settings);
-  const works = [{ key: 'a'.repeat(64), title: '测试作品', publishedAt: '2026年12月08日 20:00', count: 2 }];
+  const works = [
+    { key: 'a'.repeat(64), title: 'Chrome AI 测试作品', publishedAt: '2026年12月08日 20:00' },
+    { key: 'd'.repeat(64), title: '另一条作品', publishedAt: '2026年12月07日 20:00' },
+  ];
   const recent = ['1','2','3','4','5'].map(n => ({ key: n.repeat(64), title: `最新视频 ${n}`, publishedAt: `2026年12月08日 20:0${n}` }));
   const checkedWorks = [];
   let defaultLookups = 0;
   let savedWorks = null;
+  let workReads = 0;
   const comments = ['b', 'c'].map(letter => ({ key: letter.repeat(64), author: '观众', postedAt: '今天', text: `作品很好看 ${letter}` }));
   const sent = [];
   let challenge = false;
@@ -35,7 +43,10 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
     douyin_accounts: () => [{ name: 'main', handle: 'demo' }],
     douyin_drafts: () => [],
     douyin_comment_works: async (account, mode) => {
-      if (mode === 'refresh') savedWorks = { items: works, videoKeys: [], updatedAt: Date.now() };
+      if (mode === 'refresh') {
+        workReads++;
+        savedWorks = { items: works, videoKeys: [], updatedAt: Date.now() };
+      }
       return savedWorks;
     },
     douyin_recent_comment_videos: async (account, handle, count) => {
@@ -67,10 +78,34 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   const page = await browser.newPage();
   await page.goto(`${dashboard.url}/#comments`);
   await page.getByRole('button', { name: '读取作品' }).click();
-  await page.getByLabel('作品', { exact: true }).selectOption(works[0].key);
+  const picker = page.getByLabel('作品', { exact: true });
+  const search = page.getByLabel('搜索作品标题');
+  await search.fill('ＣＨＲＯＭＥ ai');
+  await page.getByText('匹配 1 个作品').waitFor();
+  assert.equal(await picker.locator('option').count(), 2);
+  await search.press('Enter');
+  assert.equal(await picker.evaluate(node => document.activeElement === node), true);
+  await picker.selectOption(works[0].key);
+  await search.fill('另一条');
+  assert.equal(await picker.inputValue(), works[0].key);
+  assert.equal(workReads, 1);
+  const preset = page.getByLabel('回复预设');
+  const prompt = page.getByLabel('回复提示词');
+  await preset.selectOption('tech');
+  assert.match(await prompt.inputValue(), /只回应有依据/);
+  await prompt.fill('自定义：像在聊浏览器设置，直接说具体建议');
+  await page.getByRole('button', { name: '恢复当前预设' }).click();
+  assert.match(await prompt.inputValue(), /只回应有依据/);
   await page.getByLabel('每个作品最多抽取几条').fill('1');
   assert.equal(await page.getByLabel('发送前确认').isChecked(), true);
   await page.getByRole('button', { name: '抽取并生成预览' }).click();
+  await page.getByLabel('回复内容').waitFor();
+  assert.match(modelInputs[0].messages[0].content, /只回应有依据/);
+  assert.equal(JSON.parse(modelInputs[0].messages[1].content).title, works[0].title);
+  await prompt.fill('只描述一个我能直接验证的细节');
+  await page.getByRole('button', { name: '重新生成' }).click();
+  await page.getByText('已重新生成。').waitFor();
+  assert.match(modelInputs[1].messages[0].content, /只描述一个我能直接验证的细节/);
   await page.getByLabel('回复内容').fill('人工修改后的回复');
   assert.equal(sent.length, 0);
   await page.getByRole('button', { name: '确认发送勾选的回复' }).click();
@@ -93,7 +128,7 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   assert.equal(defaultLookups, 0);
   await page.reload();
   await page.getByRole('button', { name: '刷新作品' }).waitFor();
-  assert.equal(await page.getByLabel('作品', { exact: true }).locator('option').count(), 2);
+  assert.equal(await picker.locator('option').count(), 3);
   assert.equal(await page.getByLabel('作品', { exact: true }).inputValue(), '');
   await page.getByLabel('每个作品最多抽取几条').fill('1');
   await page.getByRole('button', { name: '抽取并生成预览' }).click();

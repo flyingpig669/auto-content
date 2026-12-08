@@ -5,6 +5,12 @@ export function mountComments({ api, byId, action, message, queue }) {
   const form = byId('comment-reply-form');
   const account = byId('comment-account');
   const work = byId('comment-work');
+  const workSearch = byId('comment-work-search');
+  const workMatches = byId('comment-work-matches');
+  const preset = byId('comment-preset');
+  const prompt = byId('comment-prompt');
+  const resetPrompt = byId('comment-reset-prompt');
+  const style = byId('comment-style');
   const confirm = byId('comment-confirm');
   const preview = byId('comment-preview');
   const feedback = byId('comment-feedback');
@@ -17,6 +23,9 @@ export function mountComments({ api, byId, action, message, queue }) {
   let accountSignature = null;
   let generation = 0;
   let workRequest = 0;
+  let catalogue = [];
+  let presets = [];
+  let presetsRequest;
 
   function clearPreview() {
     generation++;
@@ -29,23 +38,59 @@ export function mountComments({ api, byId, action, message, queue }) {
   function resetWorks() {
     workRequest++;
     clearPreview();
-    work.replaceChildren(defaultWork());
+    catalogue = [];
+    workSearch.value = '';
+    filterWorks();
     workStatus.textContent = '';
     loadWorks.textContent = '读取作品';
   }
 
+  function searchText(value) { return value.normalize('NFKC').toLocaleLowerCase().trim(); }
+
+  function filterWorks() {
+    const selected = work.value;
+    const query = searchText(workSearch.value);
+    const terms = query ? query.split(/\s+/u) : [];
+    const matched = catalogue.filter(item => terms.every(term => searchText(item.title).includes(term)));
+    const included = catalogue.find(item => item.key === selected);
+    const visible = included && !matched.includes(included) ? [included, ...matched] : matched;
+    work.replaceChildren(defaultWork(), ...visible.map(item =>
+      new Option(`${item.title}${item.publishedAt ? ` · ${item.publishedAt}` : ''}`, item.key)));
+    if (included) work.value = selected;
+    workMatches.hidden = !query;
+    workMatches.textContent = matched.length ? `匹配 ${matched.length} 个作品` : '未找到匹配的作品';
+  }
+
   function applyWorks({ items, updatedAt }) {
     const selected = work.value;
-    work.replaceChildren(defaultWork(), ...items.map(item =>
-      new Option(`${item.title}${item.publishedAt ? ` · ${item.publishedAt}` : ''}`, item.key)));
-    if (items.some(item => item.key === selected)) work.value = selected;
+    catalogue = items;
+    filterWorks();
     if (work.value !== selected) clearPreview();
     if (updatedAt == null) return;
     workStatus.textContent = `本机已保存 ${items.length} 个作品 · 更新于 ${formatTime(updatedAt)}`;
     loadWorks.textContent = '刷新作品';
   }
 
+  function applyPreset() {
+    const selected = presets.find(item => item.id === preset.value);
+    if (selected) prompt.value = selected.prompt;
+  }
+
+  function loadPresets() {
+    if (presetsRequest) return;
+    presetsRequest = api(`${prefix}/presets`).then(({ items }) => {
+      presets = items;
+      preset.replaceChildren(...items.map(({ id, label }) => new Option(label, id)));
+      if (!prompt.value) applyPreset();
+      resetPrompt.disabled = !items.length;
+    }).catch(() => {
+      presetsRequest = undefined;
+      prompt.placeholder = '预设暂未加载，可手动填写提示词';
+    });
+  }
+
   async function restoreWorks() {
+    loadPresets();
     const name = account.value;
     if (!name) return;
     const version = ++workRequest;
@@ -83,7 +128,7 @@ export function mountComments({ api, byId, action, message, queue }) {
       reply.placeholder = item.reply === null ? 'AI 建议跳过，可手动填写' : '编辑回复';
       reply.setAttribute('aria-label', '回复内容');
       const regenerate = button('重新生成', () => action(card, status, async () => {
-        const result = await api(`${prefix}/regenerate`, { previewId, commentKey: item.key });
+        const result = await api(`${prefix}/regenerate`, { previewId, commentKey: item.key, prompt: prompt.value, style: style.value });
         reply.value = result.reply ?? '';
         checked.checked = Boolean(result.reply);
         return { message: result.reply === null ? 'AI 建议跳过这条评论。' : '已重新生成。' };
@@ -103,6 +148,14 @@ export function mountComments({ api, byId, action, message, queue }) {
   showMode();
   account.addEventListener('change', () => { resetWorks(); void restoreWorks(); });
   work.addEventListener('change', clearPreview);
+  workSearch.addEventListener('input', filterWorks);
+  workSearch.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    work.focus();
+  });
+  preset.addEventListener('change', applyPreset);
+  resetPrompt.addEventListener('click', applyPreset);
   confirm.addEventListener('change', () => { clearPreview(); showMode(); });
 
   loadWorks.addEventListener('click', () => action(form, feedback, async () => {
@@ -129,7 +182,7 @@ export function mountComments({ api, byId, action, message, queue }) {
       const stage = generation;
       const data = await api(`${prefix}/start`, {
         account: account.value, ...(work.value && { workKey: work.value }), count: byId('comment-count').valueAsNumber,
-        style: byId('comment-style').value, confirm: confirm.checked,
+        style: style.value, prompt: prompt.value, confirm: confirm.checked,
       });
       if (data.task) {
         void queue.refresh();

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { CommentSendUncertain, generateCommentReply, replyStyle, replyText, requireCommentModel, sampleComments } from '../../comment-replies.js';
+import { CommentSendUncertain, commentPromptPresets, generateCommentReply, replyPrompt, replyStyle, replyText, requireCommentModel, sampleComments } from '../../comment-replies.js';
 import type { CommentDraft, CommentWork } from '../../comment-replies.js';
 import { accountName, UserAction, VerificationRequired } from '../../model.js';
 import type { PublishQueue, QueueContext } from '../../queue.js';
@@ -14,7 +14,8 @@ const recentVideoCount = 5;
 const maxPerWork = 10;
 const key = z.string().regex(/^[a-f\d]{64}$/u);
 const startSchema = z.strictObject({
-  account: accountName, workKey: key.optional(), count: z.number().int().min(1).max(maxPerWork), style: replyStyle, confirm: z.boolean(),
+  account: accountName, workKey: key.optional(), count: z.number().int().min(1).max(maxPerWork),
+  style: replyStyle, prompt: replyPrompt.optional(), confirm: z.boolean(),
 });
 type Start = z.output<typeof startSchema>;
 type Batch = Start & { handle: string; work?: CommentWork };
@@ -66,7 +67,7 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
       for (const [offset, comment] of selected.entries()) {
         await ctx?.checkpoint();
         ctx?.setStage(`生成回复 · 作品 ${index + 1}/${targets.length} · ${offset + 1}/${selected.length}`);
-        const reply = await generateCommentReply(config, work.title, comment.text, batch.style);
+        const reply = await generateCommentReply(config, work.title, comment.text, batch.style, batch.prompt);
         items.push({ ...comment, work, reply });
       }
     }
@@ -103,6 +104,8 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
     });
   }
 
+  app.get(`${prefix}/presets`, ctx => ctx.json(200, { items: commentPromptPresets }));
+
   app.post(`${prefix}/works`, async ctx => {
     const { account, mode } = await ctx.body(z.strictObject({
       account: accountName, mode: z.enum(['stored', 'prefer_cache', 'refresh']).default('prefer_cache'),
@@ -129,11 +132,14 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
   });
 
   app.post(`${prefix}/regenerate`, async ctx => {
-    const { previewId, commentKey } = await ctx.body(z.strictObject({ previewId: z.uuid(), commentKey: key }));
+    const { previewId, commentKey, prompt, style } = await ctx.body(z.strictObject({
+      previewId: z.uuid(), commentKey: key, prompt: replyPrompt.optional(), style: replyStyle.optional(),
+    }));
     const preview = getPreview(previewId);
     const item = preview.items.find(comment => comment.key === commentKey);
     if (!item) throw new UserAction('找不到这条评论。');
-    const reply = await generateCommentReply(settings.getTranslationConfig(), item.work.title, item.text, preview.batch.style);
+    const reply = await generateCommentReply(settings.getTranslationConfig(), item.work.title, item.text,
+      style ?? preview.batch.style, prompt ?? preview.batch.prompt);
     ctx.json(200, { reply });
   });
 
