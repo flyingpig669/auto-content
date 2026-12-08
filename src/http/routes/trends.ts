@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { UserAction } from '../../model.js';
+import { deepseekBalance } from '../../trends/deepseek-balance.js';
 import { searchPosts } from '../../trends/search.js';
 import { credentialPatch, searchMode, translationPatch } from '../../trends/settings.js';
 import { translateToChinese } from '../../trends/translator.js';
@@ -79,6 +80,10 @@ export function registerTrendsRoutes(
 
   app.post('/api/trends/translation', async ctx => {
     ctx.json(200, trends.settings.saveTranslation(await ctx.body(translationPatch)));
+  });
+
+  app.get('/api/trends/translation/balance', async ctx => {
+    ctx.json(200, { balance: await deepseekBalance(trends.settings.getTranslationConfig()) });
   });
 
   app.post('/api/trends/translation/test', async ctx => {

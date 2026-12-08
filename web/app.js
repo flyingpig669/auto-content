@@ -90,7 +90,35 @@ const TRANSLATION_PRESETS = {
   ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
 };
 
+let balanceRequest = 0;
+const translationBalance = document.createElement('span');
+translationBalance.setAttribute('role', 'status');
+translationBalance.hidden = true;
+byId('translation-mode-overview').after(translationBalance);
+
+async function renderTranslationBalance(provider) {
+  const node = translationBalance;
+  const request = ++balanceRequest;
+  node.hidden = !provider;
+  if (!provider) return;
+  if (provider === 'gateway') {
+    node.textContent = '余额请在当前网关查看';
+    return;
+  }
+  node.textContent = '查询 DeepSeek 余额…';
+  try {
+    const { balance } = await api('/api/trends/translation/balance');
+    if (request !== balanceRequest) return;
+    const totals = balance?.balance_infos.map(({ currency, total_balance }) =>
+      `${currency === 'CNY' ? '¥' : '$'}${total_balance}`).join(' / ');
+    node.textContent = totals ? `余额 ${totals}${balance.is_available ? '' : '（余额不足）'}` : '暂无余额数据';
+  } catch (error) {
+    if (request === balanceRequest) node.textContent = error.message;
+  }
+}
+
 function renderTranslation(translation) {
+  void renderTranslationBalance(translation?.balanceProvider);
   const status = byId('translation-status');
   const overview = byId('translation-mode-overview');
   const ribbon = byId('ribbon-translation');

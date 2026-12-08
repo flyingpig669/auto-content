@@ -5,6 +5,7 @@ import { parseEnv } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { UserAction } from '../model.js';
+import { balanceProvider } from './deepseek-balance.js';
 
 const keys = ['xToken', 'braveToken'] as const;
 const envKeys = {xToken:'X_BEARER_TOKEN', braveToken:'BRAVE_SEARCH_API_KEY'} as const;
@@ -33,6 +34,7 @@ export type TranslationRuntimeConfig = {
   llmModel: string;
 };
 export type TranslationStatus = {
+  balanceProvider: ReturnType<typeof balanceProvider>;
   provider: TranslationProvider;
   llmConfigured: boolean;
   llmKeyHint: string | null;
@@ -131,6 +133,7 @@ export class TrendSettings {
     const source = hasSavedKey ? 'saved' : cfg.llmApiKey ? 'env' : 'none';
     return {
       provider: cfg.provider,
+      balanceProvider: balanceProvider(cfg),
       llmConfigured: Boolean(cfg.llmApiKey),
       llmKeyHint: maskKey(cfg.llmApiKey),
       llmBaseUrl: cfg.llmBaseUrl,
