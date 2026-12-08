@@ -8,8 +8,8 @@ import type { Content, Kind, ScheduleChange, Work } from './model.js';
 import { MusicSelector } from './browser/music.js';
 import type { HistoryMusicList } from './browser/music.js';
 import { douyinCaption } from './douyin-caption.js';
-import type { CommentWork, DouyinComment } from './comment-replies.js';
-import { commentPath, openUnrepliedComments, readCommentCandidates, readCommentWorks, readRecentCommentVideos, sendCommentOnPage } from './browser/comments.js';
+import type { CommentWork, CommentWorks, DouyinComment } from './comment-replies.js';
+import { commentPath, openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from './browser/comments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -39,8 +39,7 @@ export interface BrowserAdapter {
   works(account: string, identity: string, page?: number, kind?: Kind): Promise<Work[]>;
   historyMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
   favoriteMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
-  commentWorks?(account: string, identity: string): Promise<CommentWork[]>;
-  recentCommentVideos?(account: string, identity: string, limit: number): Promise<CommentWork[]>;
+  commentWorks?(account: string, identity: string): Promise<CommentWorks>;
   commentCandidates?(account: string, identity: string, work: CommentWork): Promise<DouyinComment[]>;
   sendCommentReply?(account: string, identity: string, work: CommentWork, comment: DouyinComment,
     reply: string, ready: () => Promise<void>, claim: () => boolean): Promise<boolean>;
@@ -334,9 +333,6 @@ export class DouyinBrowser implements BrowserAdapter {
   }
   commentWorks(account: string, identity: string) {
     return this.inComments(account, identity, readCommentWorks);
-  }
-  recentCommentVideos(account: string, identity: string, limit: number) {
-    return this.inComments(account, identity, (page, load) => readRecentCommentVideos(page, limit, load));
   }
   commentCandidates(account: string, identity: string, work: CommentWork) {
     return this.inComments(account, identity, async (page, load) =>

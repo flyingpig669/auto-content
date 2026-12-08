@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Locator, Page, Request } from 'playwright';
-import type { CommentWork, DouyinComment } from '../comment-replies.js';
+import type { CommentWork, CommentWorks, DouyinComment } from '../comment-replies.js';
 import { UserAction } from '../model.js';
 
 export const commentPath = '/creator-micro/interactive/comment';
@@ -14,6 +14,10 @@ type PickerPage = { item_info_list: PickerItem[]; has_more: boolean; cursor?: st
 
 function hash(parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function pickerRows(dialog: Locator) {
+  return dialog.locator(knownWorks).filter({ visible: true });
 }
 
 async function one(locator: Locator, reason: string) {
@@ -30,7 +34,7 @@ async function openWorkPicker(page: Page) {
 }
 
 async function workRows(dialog: Locator) {
-  const visible = dialog.locator(knownWorks).filter({ visible: true });
+  const visible = pickerRows(dialog);
   const empty = dialog.getByText(/^(暂无作品|暂无数据|无匹配作品)$/u).filter({ visible: true });
   await visible.or(empty).first().waitFor({ timeout: wait }).catch(() => {});
   if (!(await visible.count()) && !(await empty.count())) throw new UserAction('抖音作品列表尚未载入，请重新读取。');
@@ -43,14 +47,6 @@ async function workRows(dialog: Locator) {
   }));
   return values.flatMap((work, index) => work.title && work.publishedAt
     ? [{ work: { ...work, key: hash([work.title, work.publishedAt]) }, row: visible.nth(index) }] : []);
-}
-
-export async function readCommentWorks(page: Page, load?: () => Promise<void>) {
-  let works: CommentWork[] = [];
-  for await (const { rows } of workPages(page, load)) works = rows.map(({ work }) => work);
-  const counts = new Map<string, number>();
-  for (const { key } of works) counts.set(key, (counts.get(key) ?? 0) + 1);
-  return works.filter(({ key }) => counts.get(key) === 1);
 }
 
 async function pickerResponse<T>(page: Page, action: () => Promise<T>) {
@@ -73,11 +69,14 @@ async function pickerResponse<T>(page: Page, action: () => Promise<T>) {
 async function nextPickerPage(page: Page, dialog: Locator, previousCount: number) {
   const scroll = await one(dialog.locator('[class*="scroll-"]'), '无法找到抖音作品列表的滚动区域。');
   const { listing } = await pickerResponse(page, () => scroll.evaluate(element => { element.scrollTop = element.scrollHeight; }));
-  if (listing.item_info_list.length) {
-    await dialog.locator(knownWorks).filter({ visible: true }).nth(previousCount).waitFor({ timeout: wait })
-      .catch(() => { throw new UserAction('抖音已返回下一页，作品列表未完成刷新。'); });
-  }
+  if (listing.item_info_list.length) await waitForPageRows(dialog, previousCount + listing.item_info_list.length);
   return listing;
+}
+
+async function waitForPageRows(dialog: Locator, count: number) {
+  if (!count) return;
+  await pickerRows(dialog).nth(count - 1).waitFor({ timeout: wait })
+    .catch(() => { throw new UserAction('抖音已返回作品数据，列表未完整载入，请重新读取。'); });
 }
 
 async function* workPages(page: Page, load?: () => Promise<void>) {
@@ -91,12 +90,13 @@ async function* workPages(page: Page, load?: () => Promise<void>) {
   });
   const seen = new Set<string>();
   let listing = first;
+  await waitForPageRows(dialog, first.item_info_list.length);
   for (;;) {
     yield { rows: await workRows(dialog), entries: listing.item_info_list };
     if (!listing.has_more) return;
     if (!listing.cursor || seen.has(listing.cursor)) throw new UserAction('抖音作品列表未能翻页，请重新读取。');
     seen.add(listing.cursor);
-    const count = await dialog.locator(knownWorks).filter({ visible: true }).count();
+    const count = await pickerRows(dialog).count();
     listing = await nextPickerPage(page, dialog, count);
   }
 }
@@ -117,9 +117,12 @@ function comparisonTitle(value: string | undefined) {
   return value?.replace(/[\s*\u200b\ufeff]/gu, '') ?? '';
 }
 
-export async function readRecentCommentVideos(page: Page, limit: number, load?: () => Promise<void>) {
-  const targets: CommentWork[] = [];
+export async function readCommentWorks(page: Page, load?: () => Promise<void>): Promise<CommentWorks> {
+  let works: CommentWork[] = [];
+  const videoKeys = new Set<string>();
+  let matchesComplete = true;
   for await (const { rows, entries: pageItems } of workPages(page, load)) {
+    works = rows.map(({ work }) => work);
     const entries = pageItems
       .filter(item => workMinute(item.create_time))
       .sort((left, right) => workMinute(right.create_time).localeCompare(workMinute(left.create_time)));
@@ -129,13 +132,17 @@ export async function readRecentCommentVideos(page: Page, limit: number, load?: 
       const exact = sameMinute.filter(({ work }) => comparisonTitle(work.title) === comparisonTitle(item.title));
       const sameMinuteCount = entries.filter(other => workMinute(other.create_time) === minute).length;
       const match = exact.length === 1 ? exact[0] : sameMinute.length === 1 && sameMinuteCount === 1 ? sameMinute[0] : undefined;
-      if (!match) throw new UserAction('无法唯一匹配最新视频和评论作品，请检查抖音作品列表。');
-      if (targets.some(work => work.key === match.work.key)) continue;
-      targets.push(match.work);
-      if (targets.length === limit) return targets;
+      if (match) videoKeys.add(match.work.key);
+      else matchesComplete = false;
     }
+    if (pageItems.some(item => isVideo(item) && !workMinute(item.create_time))) matchesComplete = false;
   }
-  return targets;
+  const counts = new Map<string, number>();
+  for (const { key } of works) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return {
+    items: works.filter(({ key }) => counts.get(key) === 1),
+    videoKeys: matchesComplete && [...videoKeys].every(key => counts.get(key) === 1) ? [...videoKeys] : null,
+  };
 }
 
 export async function openUnrepliedComments(page: Page, work: CommentWork, load?: () => Promise<void>) {

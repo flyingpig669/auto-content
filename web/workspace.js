@@ -49,6 +49,7 @@ export function mountWorkspace(ui) {
     if(route==='music') music.load();
     if(route==='automation') automation.load();
     if(route==='works') publisher.ensureWorksLoaded();
+    if(route==='comments') void comments.restoreWorks();
     if(route==='settings') ui.loadLogs?.();
     queue.renderRouteChanged();
     if(route==='publish') {

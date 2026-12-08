@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import type { CommentWorks, CommentWorksSnapshot } from './comment-replies.js';
 import type { Account, AutomationRule, AutomationRun, Content, Draft, Evidence, Job, Operation, State } from './model.js';
 import { automationRuleSchema, UserAction } from './model.js';
 
@@ -32,6 +33,9 @@ export class Store {
         state TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (handle, comment_key)
+      );
+      CREATE TABLE IF NOT EXISTS douyin_comment_works (
+        handle TEXT PRIMARY KEY, works TEXT NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS drafts (
         id TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES accounts(name),
@@ -78,6 +82,18 @@ export class Store {
   }
   hasCommentReply(handle: string, key: string) {
     return Boolean(this.db.prepare('SELECT 1 FROM douyin_comment_replies WHERE handle=? AND comment_key=?').get(handle, key));
+  }
+  commentWorks(handle: string): CommentWorksSnapshot | null {
+    const row = this.db.prepare('SELECT works, updated_at FROM douyin_comment_works WHERE handle=?').get(handle);
+    if (!row) return null;
+    return { ...(JSON.parse(String(row.works)) as CommentWorks), updatedAt: Number(row.updated_at) };
+  }
+  saveCommentWorks(handle: string, works: CommentWorks): CommentWorksSnapshot {
+    const updatedAt = this.now();
+    this.db.prepare(`INSERT INTO douyin_comment_works(handle, works, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(handle) DO UPDATE SET works=excluded.works, updated_at=excluded.updated_at`)
+      .run(handle, JSON.stringify(works), updatedAt);
+    return { ...works, updatedAt };
   }
   claimCommentReply(handle: string, key: string) {
     return this.db.prepare("INSERT OR IGNORE INTO douyin_comment_replies VALUES (?, ?, 'pending', ?)").run(handle, key, this.now()).changes === 1;

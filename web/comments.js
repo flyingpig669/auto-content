@@ -1,4 +1,4 @@
-import { button, el } from './workspace-ui.js';
+import { button, el, formatTime } from './workspace-ui.js';
 
 export function mountComments({ api, byId, action, message, queue }) {
   const prefix = '/api/douyin/comments';
@@ -10,10 +10,13 @@ export function mountComments({ api, byId, action, message, queue }) {
   const feedback = byId('comment-feedback');
   const previewFeedback = byId('comment-preview-feedback');
   const results = byId('comment-results');
+  const workStatus = byId('comment-work-status');
+  const loadWorks = byId('comment-load-works');
   const defaultWork = () => new Option('最近发布的 5 个视频', '');
   let previewId = null;
   let accountSignature = null;
   let generation = 0;
+  let workRequest = 0;
 
   function clearPreview() {
     generation++;
@@ -24,8 +27,32 @@ export function mountComments({ api, byId, action, message, queue }) {
   }
 
   function resetWorks() {
+    workRequest++;
     clearPreview();
     work.replaceChildren(defaultWork());
+    workStatus.textContent = '';
+    loadWorks.textContent = '读取作品';
+  }
+
+  function applyWorks({ items, updatedAt }) {
+    const selected = work.value;
+    work.replaceChildren(defaultWork(), ...items.map(item =>
+      new Option(`${item.title}${item.publishedAt ? ` · ${item.publishedAt}` : ''}`, item.key)));
+    if (items.some(item => item.key === selected)) work.value = selected;
+    if (work.value !== selected) clearPreview();
+    if (updatedAt == null) return;
+    workStatus.textContent = `本机已保存 ${items.length} 个作品 · 更新于 ${formatTime(updatedAt)}`;
+    loadWorks.textContent = '刷新作品';
+  }
+
+  async function restoreWorks() {
+    const name = account.value;
+    if (!name) return;
+    const version = ++workRequest;
+    try {
+      const data = await api(`${prefix}/works`, { account: name, mode: 'stored' });
+      if (version === workRequest) applyWorks(data);
+    } catch { /* 本机读取失败时保留当前下拉列表。 */ }
   }
 
   function showMode() {
@@ -74,18 +101,18 @@ export function mountComments({ api, byId, action, message, queue }) {
 
   resetWorks();
   showMode();
-  account.addEventListener('change', resetWorks);
+  account.addEventListener('change', () => { resetWorks(); void restoreWorks(); });
   work.addEventListener('change', clearPreview);
   confirm.addEventListener('change', () => { clearPreview(); showMode(); });
 
-  byId('comment-load-works').addEventListener('click', () => action(form, feedback, async () => {
+  loadWorks.addEventListener('click', () => action(form, feedback, async () => {
     if (!account.value) throw new Error('请先绑定抖音账号。');
     const name = account.value;
-    resetWorks();
-    const { items } = await api(`${prefix}/works`, { account: name });
-    if (account.value !== name) return { message: '' };
-    work.replaceChildren(defaultWork());
-    work.append(...items.map(item => new Option(`${item.title}${item.publishedAt ? ` · ${item.publishedAt}` : ''}`, item.key)));
+    const version = ++workRequest;
+    const data = await api(`${prefix}/works`, { account: name, mode: 'refresh' });
+    if (version !== workRequest) return { message: '' };
+    applyWorks(data);
+    const { items } = data;
     return { message: items.length ? `已读取 ${items.length} 个作品。` : '创作者中心当前没有可选作品。' };
   }));
 
@@ -110,6 +137,7 @@ export function mountComments({ api, byId, action, message, queue }) {
       }
       if (stage !== generation) return { message: '选择已变更，请重新抽取。' };
       showPreview(data);
+      if (!work.value) void restoreWorks();
       return { message: data.items.length ? `已检查 ${data.workCount} 个作品，抽取 ${data.items.length} 条评论。`
         : data.workCount ? `检查了 ${data.workCount} 个作品，没有可回复的未回复评论。` : '没有找到已发布的视频。' };
     });
@@ -130,6 +158,7 @@ export function mountComments({ api, byId, action, message, queue }) {
   });
 
   return {
+    restoreWorks,
     setAccounts(accounts) {
       const bound = accounts.filter(item => item.handle);
       const signature = JSON.stringify(bound);
@@ -140,6 +169,7 @@ export function mountComments({ api, byId, action, message, queue }) {
       if (!bound.length) account.add(new Option('请先在设置中绑定账号', ''));
       if (bound.some(item => item.name === selected)) account.value = selected;
       resetWorks();
+      if (!form.closest('[data-screen]').hidden) void restoreWorks();
     },
   };
 }

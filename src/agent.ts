@@ -1,6 +1,6 @@
 import type { BrowserAdapter } from './browser.js';
 import { CommentSendUncertain } from './comment-replies.js';
-import type { CommentWork, DouyinComment } from './comment-replies.js';
+import type { CommentWork, CommentWorksMode, DouyinComment } from './comment-replies.js';
 import { importContent, verifyContent } from './assets.js';
 import { beijing, LATE_MS, UserAction, VerificationRequired } from './model.js';
 import type { Content, Input, Job, Publish, ScheduleChange, Work } from './model.js';
@@ -9,6 +9,7 @@ import type { PublishDiagnosis } from './publish-diagnosis.js';
 import { Store } from './store.js';
 
 const previewLifetime = 30 * 60_000;
+const commentWorksLifetime = 10 * 60_000;
 
 export class Agent {
   private readonly pending = new Map<string, Promise<unknown>>();
@@ -84,18 +85,24 @@ export class Agent {
   }
   douyin_accounts() { return this.store.accounts(); }
 
-  douyin_comment_works(account: string) {
-    return this.serial(account, () => {
-      if (!this.browser.commentWorks) throw new UserAction('当前浏览器不支持抖音评论管理。');
-      return this.browser.commentWorks(account, this.identity(account));
-    });
+  private async loadCommentWorks(account: string, handle: string, refresh = false) {
+    const saved = this.store.commentWorks(handle);
+    if (!refresh && saved && this.now() - saved.updatedAt < commentWorksLifetime) return saved;
+    if (!this.browser.commentWorks) throw new UserAction('当前浏览器不支持抖音评论管理。');
+    const works = await this.browser.commentWorks(account, handle);
+    return this.store.saveCommentWorks(handle, works);
   }
-
+  douyin_comment_works(account: string, mode: CommentWorksMode = 'prefer_cache') {
+    if (mode === 'stored') return Promise.resolve(this.store.commentWorks(this.identity(account)));
+    return this.serial(account, () => this.loadCommentWorks(account, this.identity(account), mode === 'refresh'));
+  }
   douyin_recent_comment_videos(account: string, handle: string, limit: number) {
     return this.serial(account, async () => {
-      if (!this.browser.recentCommentVideos) throw new UserAction('当前浏览器不支持读取最近视频。');
       if (this.identity(account) !== handle) throw new UserAction('抖音账号绑定已改变，请重新选择。');
-      return this.browser.recentCommentVideos(account, handle, limit);
+      const { items, videoKeys } = await this.loadCommentWorks(account, handle);
+      if (!videoKeys) throw new UserAction('无法唯一匹配最近视频，请刷新作品列表或手动选择。');
+      const byKey = new Map(items.map(work => [work.key, work]));
+      return videoKeys.slice(0, limit).flatMap(key => byKey.get(key) ?? []);
     });
   }
 

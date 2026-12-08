@@ -24,7 +24,6 @@ type Preview = { batch: Batch; items: TargetedDraft[]; workCount: number; expire
 export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: {
   agent: DashboardAgent; queue: PublishQueue; settings: TrendSettings;
 }) {
-  const works = new Map<string, { handle: string; items: CommentWork[]; expiresAt: number }>();
   const previews = new Map<string, Preview>();
 
   function handleFor(account: string) {
@@ -105,20 +104,19 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
   }
 
   app.post(`${prefix}/works`, async ctx => {
-    const { account } = await ctx.body(z.strictObject({ account: accountName }));
-    const handle = handleFor(account);
+    const { account, mode } = await ctx.body(z.strictObject({
+      account: accountName, mode: z.enum(['stored', 'prefer_cache', 'refresh']).default('prefer_cache'),
+    }));
     if (!agent.douyin_comment_works) throw new UserAction('评论作品列表不可用。');
-    const items = await agent.douyin_comment_works(account);
-    works.set(account, { handle, items, expiresAt: Date.now() + lifetime });
-    ctx.json(200, { items });
+    const saved = await agent.douyin_comment_works(account, mode);
+    ctx.json(200, { items: saved?.items ?? [], updatedAt: saved?.updatedAt ?? null });
   });
 
   app.post(`${prefix}/start`, async ctx => {
     const input = await ctx.body(startSchema);
     const handle = handleFor(input.account);
-    const known = works.get(input.account);
-    const work = known?.handle === handle && known.expiresAt > Date.now()
-      ? known.items.find(item => item.key === input.workKey) : undefined;
+    const known = input.workKey ? await agent.douyin_comment_works?.(input.account, 'stored') : null;
+    const work = known?.items.find(item => item.key === input.workKey);
     if (input.workKey && !work) throw new UserAction('请选择有效作品，或刷新作品列表。');
     requireCommentModel(settings.getTranslationConfig());
     const batch = { ...input, handle, work };

@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { chromium } from 'playwright';
 import { startDashboard } from '../dist/dashboard.js';
+import { Agent } from '../dist/agent.js';
+import { Store } from '../dist/store.js';
 import { TrendSettings } from '../dist/trends/settings.js';
 import { Trends } from '../dist/trends/tools.js';
-import { openUnrepliedComments, readCommentCandidates, readCommentWorks, readRecentCommentVideos, sendCommentOnPage } from '../dist/browser/comments.js';
+import { openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from '../dist/browser/comments.js';
 import { VerificationRequired } from '../dist/model.js';
 
 test('评论工作台默认先确认，可切换直接发送，遇到验证码暂停并恢复', { timeout: 20_000 }, async t => {
@@ -25,13 +27,17 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   const recent = ['1','2','3','4','5'].map(n => ({ key: n.repeat(64), title: `最新视频 ${n}`, publishedAt: `2026年12月08日 20:0${n}` }));
   const checkedWorks = [];
   let defaultLookups = 0;
+  let savedWorks = null;
   const comments = ['b', 'c'].map(letter => ({ key: letter.repeat(64), author: '观众', postedAt: '今天', text: `作品很好看 ${letter}` }));
   const sent = [];
   let challenge = false;
   const agent = {
     douyin_accounts: () => [{ name: 'main', handle: 'demo' }],
     douyin_drafts: () => [],
-    douyin_comment_works: async () => works,
+    douyin_comment_works: async (account, mode) => {
+      if (mode === 'refresh') savedWorks = { items: works, videoKeys: [], updatedAt: Date.now() };
+      return savedWorks;
+    },
     douyin_recent_comment_videos: async (account, handle, count) => {
       assert.deepEqual([account, handle, count], ['main', 'demo', 5]);
       defaultLookups++;
@@ -86,6 +92,8 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   assert.notEqual(sent[0].key, sent[1].key);
   assert.equal(defaultLookups, 0);
   await page.reload();
+  await page.getByRole('button', { name: '刷新作品' }).waitFor();
+  assert.equal(await page.getByLabel('作品', { exact: true }).locator('option').count(), 2);
   assert.equal(await page.getByLabel('作品', { exact: true }).inputValue(), '');
   await page.getByLabel('每个作品最多抽取几条').fill('1');
   await page.getByRole('button', { name: '抽取并生成预览' }).click();
@@ -160,10 +168,9 @@ test('作品下拉读到末页，最近五个视频跨页选取，末页作品�
   });
   const url = 'https://creator.douyin.com/creator-micro/interactive/comment';
   await page.goto(url);
-  const all = await readCommentWorks(page);
+  const { items: all, videoKeys } = await readCommentWorks(page);
   assert.deepEqual(all.map(work => work.title), listings.flat().map(item => item.title));
-  await page.goto(url);
-  const works = await readRecentCommentVideos(page, 5);
+  const works = videoKeys.slice(0, 5).map(key => all.find(work => work.key === key));
   assert.deepEqual(works.map(work => work.title), [56,55,53,52,51].map(n => `作品 ${n}`));
   await page.goto(url);
   const panel = await openUnrepliedComments(page, all.at(-1));
@@ -195,7 +202,7 @@ test('创作者中心行内回复只能命中所选作品和评论，避开全�
       </div></div>
       <div id="notice" hidden>回复成功</div>
     </div>`);
-  const [work] = await readCommentWorks(page);
+  const { items: [work] } = await readCommentWorks(page);
   await page.locator('#picker').evaluate(node => { node.hidden = true; });
   const panel = await openUnrepliedComments(page, work);
   const [item] = await readCommentCandidates(panel, work);
@@ -205,4 +212,45 @@ test('创作者中心行内回复只能命中所选作品和评论，避开全�
   assert.equal(await sendCommentOnPage(panel, work, item, '感谢支持！', noop, noop, () => { claimed = true; return true; }), true);
   assert.equal(claimed, true);
   assert.equal(await page.evaluate(() => globalThis.sentTo), '感谢支持！');
+});
+
+test('已保存的作品目录跨重启按账号复用，自动过期，刷新失败仍保留旧目录', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'hub-comment-cache-'));
+  const database = join(root, 'agent.sqlite');
+  let now = 1_000_000;
+  let reads = 0;
+  let fail = false;
+  const browser = {
+    commentWorks: async () => {
+      reads++;
+      if (fail) throw new Error('平台不可用');
+      const work = { key: String(reads), title: '测试作品', publishedAt: '2026年12月08日 20:00' };
+      return { items: [work], videoKeys: [work.key] };
+    },
+  };
+  let store = new Store(database, () => now);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  store.addAccount('main');
+  store.bind('main', 'demo');
+  store.addAccount('other');
+  store.bind('other', 'other-demo');
+  let agent = new Agent(store, browser, root, () => now);
+  assert.equal(await agent.douyin_comment_works('main', 'stored'), null);
+  const original = await agent.douyin_comment_works('main', 'refresh');
+  store.close();
+  store = new Store(database, () => now);
+  agent = new Agent(store, browser, root, () => now);
+  assert.deepEqual(await agent.douyin_comment_works('main', 'stored'), original);
+  assert.equal(await agent.douyin_comment_works('other', 'stored'), null);
+  assert.deepEqual(await agent.douyin_recent_comment_videos('main', 'demo', 5), original.items);
+  assert.equal(reads, 1);
+  fail = true;
+  await assert.rejects(agent.douyin_comment_works('main', 'refresh'), /平台不可用/);
+  assert.deepEqual(await agent.douyin_comment_works('main', 'stored'), original);
+  fail = false;
+  now += 10 * 60_000;
+  const newest = await agent.douyin_comment_works('main');
+  assert.equal(newest.updatedAt, now);
+  assert.notDeepEqual(newest.items, original.items);
+  assert.equal(reads, 3);
 });

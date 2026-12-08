@@ -4,6 +4,9 @@ import { UserAction } from './model.js';
 import type { TranslationRuntimeConfig } from './trends/settings.js';
 
 export type CommentWork = { key: string; title: string; publishedAt: string };
+export type CommentWorks = { items: CommentWork[]; videoKeys: string[] | null };
+export type CommentWorksSnapshot = CommentWorks & { updatedAt: number };
+export type CommentWorksMode = 'stored' | 'prefer_cache' | 'refresh';
 export type DouyinComment = { key: string; author: string; text: string; postedAt: string };
 export type CommentDraft = DouyinComment & { reply: string | null };
 export class CommentSendUncertain extends UserAction {
