@@ -56,7 +56,7 @@ export type DashboardAgent = Pick<Agent,
   'douyin_accounts' | 'douyin_connect' | 'douyin_browser' | 'douyin_drafts' | 'douyin_save_draft' |
   'douyin_preview' | 'douyin_confirm' | 'douyin_submit' | 'douyin_works' | 'douyin_job' | 'douyin_schedule_change'> &
   Partial<Pick<Agent, 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics' |
-  'douyin_comment_works' | 'douyin_comment_candidates' | 'douyin_comment_reply'>>;
+  'douyin_comment_works' | 'douyin_recent_comment_videos' | 'douyin_comment_candidates' | 'douyin_comment_reply'>>;
 
 export type DashboardWorkspace = {
   xBrowser: Pick<XBrowser, 'open' | 'search' | 'status'> & Partial<Pick<XBrowser, 'capture'>>;

@@ -91,6 +91,14 @@ export class Agent {
     });
   }
 
+  douyin_recent_comment_videos(account: string, handle: string, limit: number) {
+    return this.serial(account, async () => {
+      if (!this.browser.recentCommentVideos) throw new UserAction('当前浏览器不支持读取最近视频。');
+      if (this.identity(account) !== handle) throw new UserAction('抖音账号绑定已改变，请重新选择。');
+      return this.browser.recentCommentVideos(account, handle, limit);
+    });
+  }
+
   douyin_comment_candidates(account: string, handle: string, work: CommentWork) {
     return this.serial(account, async () => {
       if (!this.browser.commentCandidates) throw new UserAction('当前浏览器不支持抖音评论管理。');

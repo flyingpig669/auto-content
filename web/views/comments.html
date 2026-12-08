@@ -2,15 +2,15 @@
       <header class="heading">
         <div>
           <h1>抖音评论回复</h1>
-          <p>从所选作品近期未回复的评论里随机抽取，使用已配置的大模型生成回复。</p>
+          <p>未指定作品时，分别从最近发布的 5 个视频抽取未回复评论。</p>
         </div>
         <a class="button secondary" href="#publish-queue">查看队列</a>
       </header>
       <form class="panel work-form" id="comment-reply-form">
         <div class="fields-grid">
           <div><label for="comment-account">抖音账号</label><select id="comment-account" required></select></div>
-          <div><label for="comment-work">作品</label><select id="comment-work" required></select></div>
-          <div><label for="comment-count">最多抽取几条</label><input id="comment-count" type="number" min="1" max="10" value="3" required></div>
+          <div><label for="comment-work">作品</label><select id="comment-work"></select></div>
+          <div><label for="comment-count">每个作品最多抽取几条</label><input id="comment-count" type="number" min="1" max="10" value="3" required></div>
           <div><label for="comment-style">回复语气（选填）</label><input id="comment-style" maxlength="300" placeholder="例如自然简短，偶尔用表情"></div>
         </div>
         <div class="search-checks"><label><input id="comment-confirm" type="checkbox" checked> 发送前确认</label></div>

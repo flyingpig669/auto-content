@@ -9,6 +9,8 @@ const menus = 'div[class*="operations-"]';
 const knownWorks = '.creator-unified-work[data-work-variant], li';
 const input = '[contenteditable="true"], textarea, input[type="text"]';
 const selector = (label: string) => ({ exact: true as const, name: label });
+type PickerItem = { item_id?: string; item_link?: string; create_time?: string; title?: string };
+type PickerPage = { item_info_list: PickerItem[]; has_more: boolean; cursor?: string };
 
 function hash(parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -21,10 +23,13 @@ async function one(locator: Locator, reason: string) {
   return visible;
 }
 
-async function workRows(page: Page) {
+async function openWorkPicker(page: Page) {
   const pick = await one(page.getByText('选择作品', { exact: true }), '创作者中心未显示「选择作品」，请检查登录或验证码。');
   await pick.click();
-  const dialog = await one(page.getByRole('dialog'), '无法定位抖音作品列表。');
+  return one(page.getByRole('dialog'), '无法定位抖音作品列表。');
+}
+
+async function workRows(dialog: Locator) {
   const visible = dialog.locator(knownWorks).filter({ visible: true });
   const empty = dialog.getByText(/^(暂无作品|暂无数据|无匹配作品)$/u).filter({ visible: true });
   await visible.or(empty).first().waitFor({ timeout: wait }).catch(() => {});
@@ -41,14 +46,96 @@ async function workRows(page: Page) {
 }
 
 export async function readCommentWorks(page: Page) {
-  const rows = await workRows(page);
+  const rows = await workRows(await openWorkPicker(page));
   const duplicates = new Set(rows.filter((row, i) => rows.some((other, j) => i !== j && other.work.key === row.work.key))
     .map(row => row.work.key));
   return rows.map(row => row.work).filter(work => !duplicates.has(work.key));
 }
 
+async function pickerResponse<T>(page: Page, action: () => Promise<T>) {
+  const [response, result] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.ok() && response.request().method() !== 'OPTIONS' && url.origin === 'https://creator.douyin.com'
+        && /^\/aweme\/v1\/creator\/item\/list\/?$/u.test(url.pathname);
+    }, { timeout: 20_000 }).catch(() => null),
+    action(),
+  ]);
+  const data = await response?.json().catch(() => null) as (Partial<PickerPage> & { status_code?: number }) | null;
+  if (!response?.ok() || data?.status_code !== 0 || typeof data.has_more !== 'boolean'
+    || (data.has_more && !Array.isArray(data.item_info_list))) {
+    throw new UserAction('无法核对抖音作品类型或翻页结果。');
+  }
+  return { result, listing: { item_info_list: data.item_info_list ?? [], has_more: data.has_more, cursor: data.cursor } };
+}
+
+async function nextPickerPage(page: Page, dialog: Locator, previousCount: number) {
+  const scroll = await one(dialog.locator('[class*="scroll-"]'), '无法找到抖音作品列表的滚动区域。');
+  const { listing } = await pickerResponse(page, () => scroll.evaluate(element => { element.scrollTop = element.scrollHeight; }));
+  if (listing.item_info_list.length) {
+    await dialog.locator(knownWorks).filter({ visible: true }).nth(previousCount).waitFor({ timeout: wait })
+      .catch(() => { throw new UserAction('抖音已返回下一页，作品列表未完成刷新。'); });
+  }
+  return listing;
+}
+
+function isVideo(item: PickerItem) {
+  const url = typeof item.item_link === 'string' ? URL.parse(item.item_link) : null;
+  return Boolean(url && /(^|\.)douyin\.com$/u.test(url.hostname) && /^\/video\/\d+\/?$/u.test(url.pathname));
+}
+
+function workMinute(value: string | undefined) {
+  const match = value?.match(/(20\d\d)年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})/u);
+  return match?.slice(1).map(part => part.padStart(2, '0')).join('') ?? '';
+}
+
+function comparisonTitle(value: string | undefined) {
+  return value?.replace(/[\s*\u200b\ufeff]/gu, '') ?? '';
+}
+
+export async function readRecentCommentVideos(page: Page, limit: number, load?: () => Promise<void>) {
+  const { result: dialog, listing: first } = await pickerResponse(page, async () => {
+    await load?.();
+    return openWorkPicker(page);
+  });
+  let listing = first;
+  const seen = new Set<string>();
+  const targets: CommentWork[] = [];
+  for (;;) {
+    const rows = await workRows(dialog);
+    const entries = listing.item_info_list
+      .filter(item => workMinute(item.create_time))
+      .sort((left, right) => workMinute(right.create_time).localeCompare(workMinute(left.create_time)));
+    for (const item of entries.filter(isVideo)) {
+      const minute = workMinute(item.create_time);
+      const sameMinute = rows.filter(({ work }) => workMinute(work.publishedAt) === minute);
+      const exact = sameMinute.filter(({ work }) => comparisonTitle(work.title) === comparisonTitle(item.title));
+      const sameMinuteCount = entries.filter(other => workMinute(other.create_time) === minute).length;
+      const match = exact.length === 1 ? exact[0] : sameMinute.length === 1 && sameMinuteCount === 1 ? sameMinute[0] : undefined;
+      if (!match) throw new UserAction('无法唯一匹配最新视频和评论作品，请检查抖音作品列表。');
+      if (targets.some(work => work.key === match.work.key)) continue;
+      targets.push(match.work);
+      if (targets.length === limit) return targets;
+    }
+    if (!listing.has_more) return targets;
+    if (!listing.cursor || seen.has(listing.cursor)) throw new UserAction('抖音作品列表未能翻页。');
+    seen.add(listing.cursor);
+    listing = await nextPickerPage(page, dialog, await dialog.locator(knownWorks).filter({ visible: true }).count());
+  }
+}
+
 export async function openUnrepliedComments(page: Page, work: CommentWork) {
-  const matches = (await workRows(page)).filter(item => item.work.key === work.key);
+  const dialog = await openWorkPicker(page);
+  let matches = (await workRows(dialog)).filter(item => item.work.key === work.key);
+  if (!matches.length && new URL(page.url()).origin === 'https://creator.douyin.com') {
+    const seen = new Set<string>();
+    while (!matches.length) {
+      const listing = await nextPickerPage(page, dialog, await dialog.locator(knownWorks).filter({ visible: true }).count());
+      matches = (await workRows(dialog)).filter(item => item.work.key === work.key);
+      if (!listing.has_more || !listing.cursor || seen.has(listing.cursor)) break;
+      seen.add(listing.cursor);
+    }
+  }
   if (matches.length !== 1) throw new UserAction('找不到唯一的目标作品，请刷新列表后重新选择。');
   await matches[0]!.row.click();
   const panel = await one(page.getByRole('tabpanel'), '找不到作品评论区。');

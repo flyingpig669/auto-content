@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 import { startDashboard } from '../dist/dashboard.js';
 import { TrendSettings } from '../dist/trends/settings.js';
 import { Trends } from '../dist/trends/tools.js';
-import { openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from '../dist/browser/comments.js';
+import { openUnrepliedComments, readCommentCandidates, readCommentWorks, readRecentCommentVideos, sendCommentOnPage } from '../dist/browser/comments.js';
 import { VerificationRequired } from '../dist/model.js';
 
 test('评论工作台默认先确认，可切换直接发送，遇到验证码暂停并恢复', { timeout: 20_000 }, async t => {
@@ -22,6 +22,9 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   settings.saveTranslation({ llmApiKey: 'fake', llmBaseUrl: `http://127.0.0.1:${model.address().port}`, llmModel: 'fixture' });
   const trends = new Trends(settings);
   const works = [{ key: 'a'.repeat(64), title: '测试作品', publishedAt: '2026年12月08日 20:00', count: 2 }];
+  const recent = ['1','2','3','4','5'].map(n => ({ key: n.repeat(64), title: `最新视频 ${n}`, publishedAt: `2026年12月08日 20:0${n}` }));
+  const checkedWorks = [];
+  let defaultLookups = 0;
   const comments = ['b', 'c'].map(letter => ({ key: letter.repeat(64), author: '观众', postedAt: '今天', text: `作品很好看 ${letter}` }));
   const sent = [];
   let challenge = false;
@@ -29,11 +32,21 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
     douyin_accounts: () => [{ name: 'main', handle: 'demo' }],
     douyin_drafts: () => [],
     douyin_comment_works: async () => works,
-    douyin_comment_candidates: async () => comments.filter(item => !sent.some(entry => entry.key === item.key)),
+    douyin_recent_comment_videos: async (account, handle, count) => {
+      assert.deepEqual([account, handle, count], ['main', 'demo', 5]);
+      defaultLookups++;
+      return recent;
+    },
+    douyin_comment_candidates: async (account, handle, work) => {
+      checkedWorks.push(work.key);
+      if (work.key === works[0].key) return comments.filter(item => !sent.some(entry => entry.key === item.key));
+      if (work === recent[1]) return [];
+      return [{ key: work.key, author: '观众', text: '新评论', postedAt: '今天' }];
+    },
     douyin_comment_reply: async (account, handle, work, item, reply, ready) => {
       if (challenge) { challenge = false; throw new VerificationRequired(); }
       await ready();
-      sent.push({ key: item.key, reply });
+      sent.push({ key: item.key, workKey: work.key, reply });
       return true;
     },
   };
@@ -49,7 +62,7 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   await page.goto(`${dashboard.url}/#comments`);
   await page.getByRole('button', { name: '读取作品' }).click();
   await page.getByLabel('作品', { exact: true }).selectOption(works[0].key);
-  await page.getByLabel('最多抽取几条').fill('1');
+  await page.getByLabel('每个作品最多抽取几条').fill('1');
   assert.equal(await page.getByLabel('发送前确认').isChecked(), true);
   await page.getByRole('button', { name: '抽取并生成预览' }).click();
   await page.getByLabel('回复内容').fill('人工修改后的回复');
@@ -71,8 +84,69 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   await page.waitForFunction(async () => (await fetch('/api/queue').then(r => r.json())).counts.completed === 2);
   assert.equal(sent[1].reply, '谢谢你的留言！');
   assert.notEqual(sent[0].key, sent[1].key);
+  assert.equal(defaultLookups, 0);
+  await page.reload();
+  assert.equal(await page.getByLabel('作品', { exact: true }).inputValue(), '');
+  await page.getByLabel('每个作品最多抽取几条').fill('1');
+  await page.getByRole('button', { name: '抽取并生成预览' }).click();
+  await page.getByText('已检查 5 个作品，抽取 4 条评论。').waitFor();
+  assert.equal(defaultLookups, 1);
+  assert.deepEqual(checkedWorks.slice(-5), recent.map(work => work.key));
+  assert.equal(await page.getByText('最新视频 2', { exact: true }).count(), 0);
+  assert.equal(sent.length, 2);
+  await page.getByRole('button', { name: '确认发送勾选的回复' }).click();
+  await page.waitForFunction(async () => (await fetch('/api/queue').then(r => r.json())).counts.completed === 3);
+  assert.deepEqual(sent.slice(2).map(item => item.workKey), recent.filter((_, i) => i !== 1).map(work => work.key));
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+});
+
+test('创作者中心按发布时间选最近五个视频，翻页并排除图文', { timeout: 20_000 }, async t => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const item = (n, format) => ({
+    item_link: `https://www.douyin.com/${format}/12345${n}`,
+    title: `作品 ${n}`, create_time: `发布于2026年12月08日 20:${n}`,
+  });
+  const newest = [item(59,'note'), item(57,'video'), item(58,'video'), item(56,'note')];
+  const older = [item(54,'video'), item(55,'video'), item(53,'video'), item(52,'video')];
+  await page.route('https://creator.douyin.com/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.includes('/item/list')) {
+      const second = url.searchParams.has('cursor');
+      return route.fulfill({ json: {
+        status_code: 0, item_info_list: second ? older : newest, has_more: !second, cursor: second ? '' : 'second',
+      } });
+    }
+    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
+      <button id="open">选择作品</button><div hidden role="dialog" id="picker">
+      <div class="scroll-fixture" id="scroller" style="height: 80px;overflow:auto"></div></div>
+      <script>
+        const load = async cursor => {
+          const data = await fetch('/aweme/v1/creator/item/list/' + cursor).then(response => response.json());
+          for (const item of data.item_info_list) {
+            const row = document.createElement('div');
+            row.className = 'creator-unified-work';
+            row.dataset.workVariant = 'picker';
+            row.style.height = '40px';
+            const heading = document.createElement('strong');
+            heading.className = 'creator-unified-work-heading';
+            heading.textContent = item.title;
+            const meta = document.createElement('span');
+            meta.className = 'creator-unified-work-meta';
+            meta.textContent = item.create_time;
+            row.append(heading, meta);
+            scroller.append(row);
+          }
+        };
+        document.getElementById('open').onclick = () => { picker.hidden = false; void load(''); };
+        scroller.onscroll = () => { scroller.onscroll = null; void load('?cursor=second'); };
+      </script>` });
+  });
+  await page.goto('https://creator.douyin.com/creator-micro/interactive/comment');
+  const works = await readRecentCommentVideos(page, 5);
+  assert.deepEqual(works.map(work => work.title), [58,57,55,54,53].map(n => `作品 ${n}`));
 });
 
 test('创作者中心行内回复只能命中所选作品和评论，避开全局发送框', { timeout: 20_000 }, async t => {

@@ -10,6 +10,7 @@ export function mountComments({ api, byId, action, message, queue }) {
   const feedback = byId('comment-feedback');
   const previewFeedback = byId('comment-preview-feedback');
   const results = byId('comment-results');
+  const defaultWork = () => new Option('最近发布的 5 个视频', '');
   let previewId = null;
   let accountSignature = null;
   let generation = 0;
@@ -24,7 +25,7 @@ export function mountComments({ api, byId, action, message, queue }) {
 
   function resetWorks() {
     clearPreview();
-    work.replaceChildren(new Option('请先读取作品', ''));
+    work.replaceChildren(defaultWork());
   }
 
   function showMode() {
@@ -38,6 +39,7 @@ export function mountComments({ api, byId, action, message, queue }) {
     previewId = data.previewId;
     for (const item of data.items) {
       const card = el('div', undefined, 'panel result-card');
+      const workTitle = el('p', item.work.title, 'meta');
       const heading = el('strong', [item.author, item.postedAt].filter(Boolean).join(' · '));
       const text = el('p', item.text);
       const checkRow = el('div', undefined, 'search-checks');
@@ -64,7 +66,7 @@ export function mountComments({ api, byId, action, message, queue }) {
       const actions = el('div', undefined, 'actions');
       actions.append(regenerate);
       card.dataset.commentKey = item.key;
-      card.append(heading, text, checkRow, reply, actions, status);
+      card.append(workTitle, heading, text, checkRow, reply, actions, status);
       results.append(card);
     }
     preview.hidden = !previewId;
@@ -82,7 +84,7 @@ export function mountComments({ api, byId, action, message, queue }) {
     resetWorks();
     const { items } = await api(`${prefix}/works`, { account: name });
     if (account.value !== name) return { message: '' };
-    work.replaceChildren(new Option(items.length ? '请选择作品' : '没有可选作品', ''));
+    work.replaceChildren(defaultWork());
     work.append(...items.map(item => new Option(`${item.title}${item.publishedAt ? ` · ${item.publishedAt}` : ''}`, item.key)));
     return { message: items.length ? `已读取 ${items.length} 个作品。` : '创作者中心当前没有可选作品。' };
   }));
@@ -99,7 +101,7 @@ export function mountComments({ api, byId, action, message, queue }) {
       clearPreview();
       const stage = generation;
       const data = await api(`${prefix}/start`, {
-        account: account.value, workKey: work.value, count: byId('comment-count').valueAsNumber,
+        account: account.value, ...(work.value && { workKey: work.value }), count: byId('comment-count').valueAsNumber,
         style: byId('comment-style').value, confirm: confirm.checked,
       });
       if (data.task) {
@@ -108,7 +110,8 @@ export function mountComments({ api, byId, action, message, queue }) {
       }
       if (stage !== generation) return { message: '选择已变更，请重新抽取。' };
       showPreview(data);
-      return { message: data.items.length ? `已抽取 ${data.items.length} 条评论。` : '当前样本没有可回复的未回复评论。' };
+      return { message: data.items.length ? `已检查 ${data.workCount} 个作品，抽取 ${data.items.length} 条评论。`
+        : data.workCount ? `检查了 ${data.workCount} 个作品，没有可回复的未回复评论。` : '没有找到已发布的视频。' };
     });
   });
 

@@ -10,13 +10,16 @@ import type { HttpApp } from '../kernel.js';
 
 const prefix = '/api/douyin/comments';
 const lifetime = 30 * 60_000;
+const recentVideoCount = 5;
+const maxPerWork = 10;
 const key = z.string().regex(/^[a-f\d]{64}$/u);
 const startSchema = z.strictObject({
-  account: accountName, workKey: key, count: z.number().int().min(1).max(10), style: replyStyle, confirm: z.boolean(),
+  account: accountName, workKey: key.optional(), count: z.number().int().min(1).max(maxPerWork), style: replyStyle, confirm: z.boolean(),
 });
 type Start = z.output<typeof startSchema>;
-type Batch = Start & { handle: string; work: CommentWork };
-type Preview = { batch: Batch; items: CommentDraft[]; expiresAt: number };
+type Batch = Start & { handle: string; work?: CommentWork };
+type TargetedDraft = CommentDraft & { work: CommentWork };
+type Preview = { batch: Batch; items: TargetedDraft[]; workCount: number; expiresAt: number };
 
 export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: {
   agent: DashboardAgent; queue: PublishQueue; settings: TrendSettings;
@@ -51,25 +54,33 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
     const config = settings.getTranslationConfig();
     requireCommentModel(config);
     if (!agent.douyin_comment_candidates) throw new UserAction('评论读取服务不可用。');
-    const comments = await whenVerified(ctx, batch.account,
-      () => agent.douyin_comment_candidates!(batch.account, batch.handle, batch.work));
-    const selected = sampleComments(comments, batch.count);
-    const items: CommentDraft[] = [];
-    for (const comment of selected) {
+    if (!batch.work && !agent.douyin_recent_comment_videos) throw new UserAction('最近视频列表不可用。');
+    const targets = batch.work ? [batch.work] : await whenVerified(ctx, batch.account,
+      () => agent.douyin_recent_comment_videos!(batch.account, batch.handle, recentVideoCount));
+    const items: TargetedDraft[] = [];
+    for (const [index, work] of targets.entries()) {
+      ctx?.setStage(`读取作品评论 ${index + 1}/${targets.length}`, 20 + 30 * index / targets.length);
+      const comments = await whenVerified(ctx, batch.account,
+        () => agent.douyin_comment_candidates!(batch.account, batch.handle, work));
+      const selected = sampleComments(comments, batch.count);
       await ctx?.checkpoint();
-      ctx?.setStage(`生成回复 ${items.length + 1}/${selected.length}`, 25 + 25 * items.length / selected.length);
-      const reply = await generateCommentReply(config, batch.work.title, comment.text, batch.style);
-      items.push({ ...comment, reply });
+      for (const [offset, comment] of selected.entries()) {
+        await ctx?.checkpoint();
+        ctx?.setStage(`生成回复 · 作品 ${index + 1}/${targets.length} · ${offset + 1}/${selected.length}`);
+        const reply = await generateCommentReply(config, work.title, comment.text, batch.style);
+        items.push({ ...comment, work, reply });
+      }
     }
-    return items;
+    return { items, workCount: targets.length };
   }
 
-  function enqueue(batch: Batch, selected?: CommentDraft[]) {
+  function enqueue(batch: Batch, selected?: { items: TargetedDraft[]; workCount: number }) {
     if (!agent.douyin_comment_reply) throw new UserAction('评论发送服务不可用。');
     return queue.enqueue({
-      kind: 'douyin_comment_reply', title: `评论回复 · ${batch.work.title}`, account: batch.account, maxAutoRetries: 0,
+      kind: 'douyin_comment_reply', title: `评论回复 · ${batch.work?.title ?? '最近 5 个视频'}`,
+      account: batch.account, maxAutoRetries: 0,
     }, async ctx => {
-      const items = selected ?? await draftBatch(batch, ctx);
+      const { items, workCount } = selected ?? await draftBatch(batch, ctx);
       let sent = 0;
       for (const [index, item] of items.entries()) {
         if (item.reply === null) continue;
@@ -77,7 +88,7 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
         try {
           const reply = item.reply;
           if (await whenVerified(ctx, batch.account, () =>
-            agent.douyin_comment_reply!(batch.account, batch.handle, batch.work, item, reply, () => ctx.checkpoint()))) sent++;
+            agent.douyin_comment_reply!(batch.account, batch.handle, item.work, item, reply, () => ctx.checkpoint()))) sent++;
         } catch (error) {
           if (error instanceof CommentSendUncertain) {
             if (error.verification) await ctx.checkpoint(error.verification, batch.account);
@@ -87,7 +98,9 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
           throw error;
         }
       }
-      return { message: items.length ? `抽取 ${items.length} 条，已发送 ${sent} 条，跳过 ${items.length - sent} 条。` : '当前样本没有可回复的未回复评论。' };
+      return { message: items.length
+        ? `检查 ${workCount} 个作品，抽取 ${items.length} 条，已发送 ${sent} 条，跳过 ${items.length - sent} 条。`
+        : workCount ? `检查了 ${workCount} 个作品，没有可回复的未回复评论。` : '没有找到已发布的视频。' };
     });
   }
 
@@ -106,15 +119,15 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
     const known = works.get(input.account);
     const work = known?.handle === handle && known.expiresAt > Date.now()
       ? known.items.find(item => item.key === input.workKey) : undefined;
-    if (!work) throw new UserAction('请选择有效作品，或刷新作品列表。');
+    if (input.workKey && !work) throw new UserAction('请选择有效作品，或刷新作品列表。');
     requireCommentModel(settings.getTranslationConfig());
     const batch = { ...input, handle, work };
     if (!input.confirm) return ctx.json(202, { task: enqueue(batch) });
     for (const [id, preview] of previews) if (preview.expiresAt <= Date.now()) previews.delete(id);
-    const items = await draftBatch(batch);
+    const { items, workCount } = await draftBatch(batch);
     const id = randomUUID();
-    if (items.length) previews.set(id, { batch, items, expiresAt: Date.now() + lifetime });
-    ctx.json(200, { previewId: items.length ? id : null, items });
+    if (items.length) previews.set(id, { batch, items, workCount, expiresAt: Date.now() + lifetime });
+    ctx.json(200, { previewId: items.length ? id : null, items, workCount });
   });
 
   app.post(`${prefix}/regenerate`, async ctx => {
@@ -122,21 +135,21 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
     const preview = getPreview(previewId);
     const item = preview.items.find(comment => comment.key === commentKey);
     if (!item) throw new UserAction('找不到这条评论。');
-    const reply = await generateCommentReply(settings.getTranslationConfig(), preview.batch.work.title, item.text, preview.batch.style);
+    const reply = await generateCommentReply(settings.getTranslationConfig(), item.work.title, item.text, preview.batch.style);
     ctx.json(200, { reply });
   });
 
   app.post(`${prefix}/send`, async ctx => {
     const { previewId, replies } = await ctx.body(z.strictObject({
       previewId: z.uuid(),
-      replies: z.array(z.strictObject({ commentKey: key, reply: replyText })).min(1).max(10),
+      replies: z.array(z.strictObject({ commentKey: key, reply: replyText })).min(1).max(recentVideoCount * maxPerWork),
     }));
     const preview = getPreview(previewId);
     if (handleFor(preview.batch.account) !== preview.batch.handle) throw new UserAction('抖音账号绑定已改变，请重新抽取。');
     const chosen = new Map(replies.map(item => [item.commentKey, item.reply]));
     const selected = preview.items.filter(item => chosen.has(item.key)).map(item => ({ ...item, reply: chosen.get(item.key)! }));
     if (selected.length !== replies.length) throw new UserAction('回复包含重复或未预览的评论。');
-    const task = enqueue(preview.batch, selected);
+    const task = enqueue(preview.batch, { items: selected, workCount: preview.workCount });
     previews.delete(previewId);
     ctx.json(202, { task });
   });

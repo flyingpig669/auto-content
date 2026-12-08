@@ -9,7 +9,7 @@ import { MusicSelector } from './browser/music.js';
 import type { HistoryMusicList } from './browser/music.js';
 import { douyinCaption } from './douyin-caption.js';
 import type { CommentWork, DouyinComment } from './comment-replies.js';
-import { commentPath, openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from './browser/comments.js';
+import { commentPath, openUnrepliedComments, readCommentCandidates, readCommentWorks, readRecentCommentVideos, sendCommentOnPage } from './browser/comments.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -40,6 +40,7 @@ export interface BrowserAdapter {
   historyMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
   favoriteMusics?(account: string, forceRefresh?: boolean): Promise<HistoryMusicList>;
   commentWorks?(account: string, identity: string): Promise<CommentWork[]>;
+  recentCommentVideos?(account: string, identity: string, limit: number): Promise<CommentWork[]>;
   commentCandidates?(account: string, identity: string, work: CommentWork): Promise<DouyinComment[]>;
   sendCommentReply?(account: string, identity: string, work: CommentWork, comment: DouyinComment,
     reply: string, ready: () => Promise<void>, claim: () => boolean): Promise<boolean>;
@@ -331,6 +332,16 @@ export class DouyinBrowser implements BrowserAdapter {
   }
   commentWorks(account: string, identity: string) {
     return this.inComments(account, identity, readCommentWorks);
+  }
+  async recentCommentVideos(account: string, identity: string, limit: number) {
+    await this.verify(account, identity);
+    const { page } = await this.session(account);
+    try {
+      return await readRecentCommentVideos(page, limit, () => this.navigate(page, new URL(commentPath, this.origin).href));
+    } catch (error) {
+      await requireVerified(page);
+      throw error;
+    }
   }
   commentCandidates(account: string, identity: string, work: CommentWork) {
     return this.inComments(account, identity, async page =>
