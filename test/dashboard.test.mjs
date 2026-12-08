@@ -16,6 +16,7 @@ test('配置中心连接账号并在浏览器保存与停用凭据', {timeout:25
   const calls = [];
   const agent = {
     douyin_accounts:()=>accounts,
+    douyin_drafts:()=>[],
     douyin_connect(input) {
       calls.push(input);
       if (input.expectedHandle) {
@@ -44,7 +45,7 @@ test('配置中心连接账号并在浏览器保存与停用凭据', {timeout:25
   await page.goto(dashboard.url+'/#settings');
   await page.getByText('已绑定 · demo-123').waitFor();
   await page.getByRole('button',{name:'打开窗口',exact:true}).click();
-  await page.getByText('已打开 main 的 Chrome 窗口。').waitFor();
+  await page.getByText('已打开 main 的抖音 Chrome 窗口',{exact:false}).waitFor();
   await page.getByLabel('账号别名').fill('editor-2');
   await page.getByRole('button',{name:'打开扫码窗口'}).click();
   await page.getByText('请在 Chrome 中扫码。').waitFor();
