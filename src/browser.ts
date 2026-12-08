@@ -316,15 +316,17 @@ export class DouyinBrowser implements BrowserAdapter {
     await this.session(account);
     if (await this.identity(account) !== identity) throw new UserAction(`当前浏览器登录的账号与已绑定抖音号 ${identity} 不符。`);
   }
-  private async commentPage(account: string, identity: string) {
+  private async inComments<T>(account: string, identity: string,
+    run: (page: Page, load?: () => Promise<void>) => Promise<T>) {
     await this.verify(account, identity);
     const { page } = await this.session(account);
-    await this.navigate(page, new URL(commentPath, this.origin).href);
-    return page;
-  }
-  private async inComments<T>(account: string, identity: string, run: (page: Page) => Promise<T>) {
-    const page = await this.commentPage(account, identity);
-    try { return await run(page); }
+    const url = new URL(commentPath, this.origin);
+    const load = () => this.navigate(page, url.href);
+    try {
+      if (url.origin === 'https://creator.douyin.com') return await run(page, load);
+      await load();
+      return await run(page);
+    }
     catch (error) {
       await requireVerified(page);
       throw error;
@@ -333,24 +335,17 @@ export class DouyinBrowser implements BrowserAdapter {
   commentWorks(account: string, identity: string) {
     return this.inComments(account, identity, readCommentWorks);
   }
-  async recentCommentVideos(account: string, identity: string, limit: number) {
-    await this.verify(account, identity);
-    const { page } = await this.session(account);
-    try {
-      return await readRecentCommentVideos(page, limit, () => this.navigate(page, new URL(commentPath, this.origin).href));
-    } catch (error) {
-      await requireVerified(page);
-      throw error;
-    }
+  recentCommentVideos(account: string, identity: string, limit: number) {
+    return this.inComments(account, identity, (page, load) => readRecentCommentVideos(page, limit, load));
   }
   commentCandidates(account: string, identity: string, work: CommentWork) {
-    return this.inComments(account, identity, async page =>
-      readCommentCandidates(await openUnrepliedComments(page, work), work));
+    return this.inComments(account, identity, async (page, load) =>
+      readCommentCandidates(await openUnrepliedComments(page, work, load), work));
   }
   sendCommentReply(account: string, identity: string, work: CommentWork, comment: DouyinComment, reply: string,
     ready: () => Promise<void>, claim: () => boolean) {
-    return this.inComments(account, identity, async page => {
-      const panel = await openUnrepliedComments(page, work);
+    return this.inComments(account, identity, async (page, load) => {
+      const panel = await openUnrepliedComments(page, work, load);
       const check = async () => { this.assertOrigin(page); await requireVerified(page); };
       return sendCommentOnPage(panel, work, comment, reply, check, ready, claim);
     });

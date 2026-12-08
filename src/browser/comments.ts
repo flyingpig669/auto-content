@@ -9,7 +9,7 @@ const menus = 'div[class*="operations-"]';
 const knownWorks = '.creator-unified-work[data-work-variant], li';
 const input = '[contenteditable="true"], textarea, input[type="text"]';
 const selector = (label: string) => ({ exact: true as const, name: label });
-type PickerItem = { item_id?: string; item_link?: string; create_time?: string; title?: string };
+type PickerItem = { media_type?: number; item_link?: string; create_time?: string; title?: string };
 type PickerPage = { item_info_list: PickerItem[]; has_more: boolean; cursor?: string };
 
 function hash(parts: string[]) {
@@ -45,11 +45,12 @@ async function workRows(dialog: Locator) {
     ? [{ work: { ...work, key: hash([work.title, work.publishedAt]) }, row: visible.nth(index) }] : []);
 }
 
-export async function readCommentWorks(page: Page) {
-  const rows = await workRows(await openWorkPicker(page));
-  const duplicates = new Set(rows.filter((row, i) => rows.some((other, j) => i !== j && other.work.key === row.work.key))
-    .map(row => row.work.key));
-  return rows.map(row => row.work).filter(work => !duplicates.has(work.key));
+export async function readCommentWorks(page: Page, load?: () => Promise<void>) {
+  let works: CommentWork[] = [];
+  for await (const { rows } of workPages(page, load)) works = rows.map(({ work }) => work);
+  const counts = new Map<string, number>();
+  for (const { key } of works) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return works.filter(({ key }) => counts.get(key) === 1);
 }
 
 async function pickerResponse<T>(page: Page, action: () => Promise<T>) {
@@ -63,7 +64,7 @@ async function pickerResponse<T>(page: Page, action: () => Promise<T>) {
   ]);
   const data = await response?.json().catch(() => null) as (Partial<PickerPage> & { status_code?: number }) | null;
   if (!response?.ok() || data?.status_code !== 0 || typeof data.has_more !== 'boolean'
-    || (data.has_more && !Array.isArray(data.item_info_list))) {
+    || ((data.has_more || data.item_info_list != null) && !Array.isArray(data.item_info_list))) {
     throw new UserAction('无法核对抖音作品类型或翻页结果。');
   }
   return { result, listing: { item_info_list: data.item_info_list ?? [], has_more: data.has_more, cursor: data.cursor } };
@@ -79,9 +80,32 @@ async function nextPickerPage(page: Page, dialog: Locator, previousCount: number
   return listing;
 }
 
+async function* workPages(page: Page, load?: () => Promise<void>) {
+  if (!load && new URL(page.url()).origin !== 'https://creator.douyin.com') {
+    yield { rows: await workRows(await openWorkPicker(page)), entries: [] as PickerItem[] };
+    return;
+  }
+  const { result: dialog, listing: first } = await pickerResponse(page, async () => {
+    await load?.();
+    return openWorkPicker(page);
+  });
+  const seen = new Set<string>();
+  let listing = first;
+  for (;;) {
+    yield { rows: await workRows(dialog), entries: listing.item_info_list };
+    if (!listing.has_more) return;
+    if (!listing.cursor || seen.has(listing.cursor)) throw new UserAction('抖音作品列表未能翻页，请重新读取。');
+    seen.add(listing.cursor);
+    const count = await dialog.locator(knownWorks).filter({ visible: true }).count();
+    listing = await nextPickerPage(page, dialog, count);
+  }
+}
+
 function isVideo(item: PickerItem) {
+  if (item.media_type === 4) return true;
   const url = typeof item.item_link === 'string' ? URL.parse(item.item_link) : null;
-  return Boolean(url && /(^|\.)douyin\.com$/u.test(url.hostname) && /^\/video\/\d+\/?$/u.test(url.pathname));
+  return Boolean(url && /(^|\.)(?:douyin|iesdouyin)\.com$/u.test(url.hostname)
+    && /^(?:\/share)?\/video\/\d+\/?$/u.test(url.pathname));
 }
 
 function workMinute(value: string | undefined) {
@@ -94,16 +118,9 @@ function comparisonTitle(value: string | undefined) {
 }
 
 export async function readRecentCommentVideos(page: Page, limit: number, load?: () => Promise<void>) {
-  const { result: dialog, listing: first } = await pickerResponse(page, async () => {
-    await load?.();
-    return openWorkPicker(page);
-  });
-  let listing = first;
-  const seen = new Set<string>();
   const targets: CommentWork[] = [];
-  for (;;) {
-    const rows = await workRows(dialog);
-    const entries = listing.item_info_list
+  for await (const { rows, entries: pageItems } of workPages(page, load)) {
+    const entries = pageItems
       .filter(item => workMinute(item.create_time))
       .sort((left, right) => workMinute(right.create_time).localeCompare(workMinute(left.create_time)));
     for (const item of entries.filter(isVideo)) {
@@ -117,27 +134,19 @@ export async function readRecentCommentVideos(page: Page, limit: number, load?: 
       targets.push(match.work);
       if (targets.length === limit) return targets;
     }
-    if (!listing.has_more) return targets;
-    if (!listing.cursor || seen.has(listing.cursor)) throw new UserAction('抖音作品列表未能翻页。');
-    seen.add(listing.cursor);
-    listing = await nextPickerPage(page, dialog, await dialog.locator(knownWorks).filter({ visible: true }).count());
   }
+  return targets;
 }
 
-export async function openUnrepliedComments(page: Page, work: CommentWork) {
-  const dialog = await openWorkPicker(page);
-  let matches = (await workRows(dialog)).filter(item => item.work.key === work.key);
-  if (!matches.length && new URL(page.url()).origin === 'https://creator.douyin.com') {
-    const seen = new Set<string>();
-    while (!matches.length) {
-      const listing = await nextPickerPage(page, dialog, await dialog.locator(knownWorks).filter({ visible: true }).count());
-      matches = (await workRows(dialog)).filter(item => item.work.key === work.key);
-      if (!listing.has_more || !listing.cursor || seen.has(listing.cursor)) break;
-      seen.add(listing.cursor);
-    }
+export async function openUnrepliedComments(page: Page, work: CommentWork, load?: () => Promise<void>) {
+  let match: Locator | undefined;
+  for await (const { rows } of workPages(page, load)) {
+    const matches = rows.filter(item => item.work.key === work.key);
+    if (matches.length === 1) match = matches[0]?.row;
+    if (matches.length) break;
   }
-  if (matches.length !== 1) throw new UserAction('找不到唯一的目标作品，请刷新列表后重新选择。');
-  await matches[0]!.row.click();
+  if (!match) throw new UserAction('找不到唯一的目标作品，请刷新列表后重新选择。');
+  await match.click();
   const panel = await one(page.getByRole('tabpanel'), '找不到作品评论区。');
   const all = await one(panel.getByText('全部评论', { exact: true }), '创作者中心未显示「全部评论」筛选。');
   await all.click();
