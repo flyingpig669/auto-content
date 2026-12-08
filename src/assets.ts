@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { copyFile, mkdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { douyinCaption } from './douyin-caption.js';
 import { UserAction } from './model.js';
 import type { Content } from './model.js';
 
@@ -10,6 +11,9 @@ export const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif'
 export const videoExtensions = new Set(['.mp4', '.mov', '.avi', '.webm', '.m4v', '.mkv']);
 
 export async function importContent(root: string, content: Content): Promise<Content> {
+  if (content.kind !== 'article' && content.description !== undefined) {
+    content = { ...content, description: douyinCaption(content.description) || undefined };
+  }
   const assets = join(root, 'assets');
   const stage = join(assets, randomUUID());
   await mkdir(stage, { recursive: true, mode: 0o700 });

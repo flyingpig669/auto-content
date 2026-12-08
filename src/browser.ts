@@ -7,6 +7,7 @@ import { beijing, HOME, MANAGE, UserAction, VerificationRequired } from './model
 import type { Content, Kind, ScheduleChange, Work } from './model.js';
 import { MusicSelector } from './browser/music.js';
 import type { HistoryMusicList } from './browser/music.js';
+import { douyinCaption } from './douyin-caption.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -446,8 +447,9 @@ export class DouyinBrowser implements BrowserAdapter {
       const titleField = await unique(titleFields);
       const separate = titleField && await titleField.evaluate((el, other) => el !== other, await desc.elementHandle());
       if (titleField && separate) await fill(titleField, content.title);
-      formSummary = separate ? content.title : [content.title, content.description].filter(Boolean).join('\n');
-      const caption = separate ? (content.description ?? '') : formSummary;
+      const description = douyinCaption(content.description ?? '');
+      formSummary = separate ? content.title : [content.title, description].filter(Boolean).join('\n');
+      const caption = separate ? description : formSummary;
       if (caption) await fill(desc, caption);
       await this.addTopics(page, content.topics, desc);
     }
