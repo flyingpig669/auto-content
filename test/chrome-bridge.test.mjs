@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {chromium} from 'playwright';
+import {postDocument} from '../chrome-extension/post.js';
 import {collectChromeResults,xSearchForm} from '../dist/trends/x-browser.js';
 
 test('扩展只申请活动标签页权限，并固定连接到本机工作台', async () => {
@@ -78,4 +80,73 @@ test('Chrome 桥接只搜索用户授权的 X 标签页，导航出 X 后终止�
   assert.match(badCapture.error,/缺少有效的原帖地址或中文译文/);
   tabs.set(7,'https://example.com/');
   assert.equal((await send({type:'status'})).ok,false);
+});
+
+test('原帖截图兼容旧版、新版和语义文章布局，且不会截取引用帖或回复', async t => {
+  const browser=await chromium.launch({channel:'chrome',headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({timezoneId:'UTC'});
+  const id='2129911426915655747';
+  const url=`https://x.com/author/status/${id}`;
+  const legacy=`<article data-testid="tweet">
+    <div data-testid="User-Name"><a href="/author">旧版作者</a></div>
+    <a href="${url}"><time datetime="2026-12-07T20:10:00Z">Dec 7</time></a>
+    <div data-testid="tweetText" lang="en">Legacy post</div>
+  </article>`;
+  const modern=`<article class="flex flex-col gap-1">
+    <a href="/author"><span>新版作者</span></a><a href="/author">@author</a>
+    <div dir="auto" lang="en">Modern post</div>
+    <a href="${url}/photo/1"><img loading="lazy" alt="原帖图"></a>
+    <a href="${url}" aria-current="page">8:10 PM · Dec 7, 2026</a>
+    <article><div dir="auto" lang="en">Quoted post</div></article>
+    <button aria-label="16 Replies. Reply">Reply</button>
+  </article>`;
+  const reply=`<article>
+    <a href="${url}">Quoted URL</a>
+    <a href="/reply/status/999"><time datetime="2026-12-07T21:10:00Z">Later</time></a>
+    <div dir="auto" lang="en">Unrelated reply</div>
+  </article>`;
+  const compact=`<section role="article">
+    <a href="/author">手机布局作者</a>
+    <a href="${url}" aria-current="page">12月7日</a>
+    <a href="${url}/photo/1"><img alt="纯图片帖"></a>
+  </section>`;
+  let content='';
+  await page.route(url,route=>route.fulfill({
+    contentType:'text/html; charset=utf-8',
+    body:`<style>article, [role=article] {width:500px;min-height:220px} button {display:block}</style>${reply}${content}`,
+  }));
+  for(const [html,text,author] of [
+    [legacy,'Legacy post','旧版作者'],
+    [modern,'Modern post','新版作者'],
+    [compact,'','手机布局作者'],
+  ]) {
+    content=html;
+    await page.goto(url);
+    const result=await page.evaluate(postDocument,{id,action:'prepare'});
+    assert.equal(result.text,text);
+    assert.equal(result.authorName,author);
+    assert.ok(Number.isFinite(Date.parse(result.publishedAt)));
+    if (text) {
+      assert.equal(result.publishedAt,'2026-12-07T20:10:00.000Z');
+      assert.ok(await page.evaluate(postDocument,{id,action:'apply-chinese',value:'中文正文'}));
+      assert.equal(await page.evaluate(()=>document.querySelector('article [dir=auto]').textContent),'Unrelated reply');
+      assert.equal((await page.evaluate(postDocument,{id,action:'prepare'})).text,'中文正文');
+    }
+  }
+  content=`<article>
+    <a href="/author">编辑帖作者</a>
+    <div dir="auto" lang="zh">修改后的正文</div>
+    <a href="${url}/photo/1"><img alt="编辑帖配图"></a>
+    <a href="${url}/history">Last edited 11:07 PM · Dec 7, 2026<span>Opens edit history</span></a>
+    <a href="${url}/analytics">6,309 Views</a>
+  </article>`;
+  await page.goto(url);
+  const edited=await page.evaluate(postDocument,{id,action:'prepare'});
+  assert.equal(edited.text,'修改后的正文');
+  assert.equal(edited.authorName,'编辑帖作者');
+  assert.equal(edited.publishedAt,new Date(Number((BigInt(id)>>22n)+1288834974657n)).toISOString());
+  content='';
+  await page.goto(url);
+  assert.equal(await page.evaluate(postDocument,{id,action:'prepare'}),null);
 });

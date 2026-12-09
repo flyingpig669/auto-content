@@ -1,4 +1,4 @@
-import { applyChineseText, clickTranslatePost, inspectPost, inspectTranslatedPost, isChinesePost, scrollPost, screenshotSlices } from './post.js';
+import { postDocument, isChinesePost, scrollPost, screenshotSlices } from './post.js';
 
 const workbench='http://127.0.0.1:43877';
 const hosts=new Set(['x.com','www.x.com','lite.x.com']);
@@ -152,14 +152,14 @@ async function capturePost(request) {
     let post;
     for(let attempt=0;attempt<36;attempt++){
       await pause(350);
-      try {post=await run(inspectPost,id,true);}
+      try {post=await run(postDocument,{id,action:'prepare'});}
       catch(error) {
         if((await currentTab(tab.id)).status!=='loading') throw error;
         continue;
       }
       if(post) {
         await pause(650);
-        post=await run(inspectPost,id,true);
+        post=await run(postDocument,{id,action:'prepare'});
         if(post) break;
       }
     }
@@ -211,12 +211,12 @@ async function capturePost(request) {
     const translated=[];
     let translatedText;
     if (!isChinesePost(language, text)) {
-      const trigger=await run(clickTranslatePost,id).catch(()=>({clicked:false,beforeText:text}));
+      const trigger=await run(postDocument,{id,action:'translate'}).catch(()=>({clicked:false,beforeText:text}));
       if (trigger?.clicked) {
         let ready=null;
         for (let attempt=0; attempt<20; attempt++) {
           await pause(400);
-          ready=await run(inspectTranslatedPost,id,trigger.beforeText ?? text).catch(()=>null);
+          ready=await run(postDocument,{id,action:'translated',value:trigger.beforeText ?? text}).catch(()=>null);
           if (ready?.box?.width) break;
         }
         if (ready?.box?.width) {
@@ -280,7 +280,7 @@ async function captureTranslatedPost(request) {
     let applied=null;
     for(let attempt=0;attempt<(samePost ? 10 : 30);attempt++){
       await pause(300);
-      try {applied=await run(applyChineseText,id,zhText);}
+      try {applied=await run(postDocument,{id,action:'apply-chinese',value:zhText});}
       catch {continue;}
       if(applied?.box?.width) break;
     }

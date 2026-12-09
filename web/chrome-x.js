@@ -10,7 +10,7 @@ export function chromeBridge(type,args={}) {
         reject(new Error('未连接 Chrome 扩展。请加载扩展，并在已登录的 X 标签页点击扩展图标授权。'));
       } else if(!result.ok) {
         const msg=result.error==='未知的扩展请求。'
-          ? 'Chrome 当前运行的是旧版扩展（可能仍指向旧目录）。请打开 chrome://extensions，移除旧版后重新「加载已解压的扩展程序」并选择 /Users/ccc/Desktop/douyin_agent/chrome-extension（确认版本为 0.4.0），再到 X 标签页重新点击扩展图标授权。'
+          ? 'Chrome 当前运行的是旧版扩展（可能仍指向旧目录）。请打开 chrome://extensions，移除旧版后重新「加载已解压的扩展程序」并选择本项目的 chrome-extension 文件夹（确认版本为 0.4.2 或更新），再到 X 标签页重新点击扩展图标授权。'
           : result.error;
         reject(new Error(msg));
       } else resolve(result.value);

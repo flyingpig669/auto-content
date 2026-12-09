@@ -360,17 +360,15 @@ export class XBrowser {
       await this.navigate(page,new URL(source.url).pathname);
       type Box={x:number;y:number;width:number;height:number};
       type Post={text:string;language:string;authorName:string;publishedAt:string;box:Box};
-      const {inspectPost,clickTranslatePost,inspectTranslatedPost,applyChineseText,isChinesePost,scrollPost,screenshotSlices}=await import(new URL('../../chrome-extension/post.js',import.meta.url).href) as {
-        inspectPost:(id:string,prepare?:boolean)=>Post|null;
-        clickTranslatePost:(id:string)=>{clicked:boolean;beforeText:string};
-        inspectTranslatedPost:(id:string,beforeText?:string)=>{translatedText:string;box:Box}|null;
-        applyChineseText:(id:string,zhText:string)=>{box:Box}|null;
+      const {postDocument,isChinesePost,scrollPost,screenshotSlices}=await import(new URL('../../chrome-extension/post.js',import.meta.url).href) as {
+        postDocument:(request:{id:string;action:string;value?:string})=>unknown;
         isChinesePost:(language:string,text:string)=>boolean;
         scrollPost:(y:number)=>{scrollX:number;scrollY:number;width:number;height:number};
         screenshotSlices:(box:Box,height:number)=>Box[];
       };
-      // Playwright passes a single argument to the document.
-      const inspect=async()=>page.evaluate(`(${inspectPost.toString()})(${JSON.stringify(source.id)}, true)`) as Promise<Post|null>;
+      const id=source.id;
+      const runPost=(action:string,value?:string)=>page.evaluate(postDocument,{id,action,value});
+      const inspect=()=>runPost('prepare') as Promise<Post|null>;
       let post: Post|null=null;
       for(let attempt=0;attempt<30;attempt++){
         post=await inspect();
@@ -399,12 +397,12 @@ export class XBrowser {
       const translated:Buffer[]=[];
       let translatedText:string|undefined;
       if (!isChinesePost(language, text)) {
-        const trigger=await page.evaluate(`(${clickTranslatePost.toString()})(${JSON.stringify(source.id)})`).catch(()=>({clicked:false,beforeText:text})) as {clicked:boolean;beforeText:string};
+        const trigger=await runPost('translate').catch(()=>({clicked:false,beforeText:text})) as {clicked:boolean;beforeText:string};
         if (trigger?.clicked) {
           let ready:{translatedText:string;box:Box}|null=null;
           for (let attempt=0; attempt<20; attempt++) {
             await page.waitForTimeout(400);
-            ready=await page.evaluate(`(${inspectTranslatedPost.toString()})(${JSON.stringify(source.id)}, ${JSON.stringify(trigger.beforeText ?? text)})`).catch(()=>null) as {translatedText:string;box:Box}|null;
+            ready=await runPost('translated',trigger.beforeText ?? text).catch(()=>null) as {translatedText:string;box:Box}|null;
             if (ready?.box?.width) break;
           }
           if (ready?.box?.width) {
@@ -424,7 +422,7 @@ export class XBrowser {
             const res = await translateToChinese(text, language, this.options.getTranslationConfig?.());
             if (res.text) {
               translatedText = res.text;
-              const injected = await page.evaluate(`(${applyChineseText.toString()})(${JSON.stringify(source.id)}, ${JSON.stringify(res.text)})`).catch(() => null) as { box: Box } | null;
+              const injected = await runPost('apply-chinese',res.text).catch(() => null) as { box: Box } | null;
               if (injected?.box?.width) {
                 const zhView = await page.evaluate(scrollPost, Math.max(0, injected.box.y - 16));
                 for (const box of screenshotSlices(injected.box, zhView.height)) translated.push(await crop(box));

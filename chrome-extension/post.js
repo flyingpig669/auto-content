@@ -1,36 +1,98 @@
-// Runs in the X document in either browser connection mode.
-export function inspectPost(id, prepare=false) {
-  if (!new RegExp('/status/'+id+'/?$','u').test(location.pathname)) return null;
-  const articles=[...document.querySelectorAll('article[data-testid="tweet"]')];
-  const article=articles.find(node=>[...node.querySelectorAll('time')].some(time=>
-    new RegExp('/status/'+id+'/?$','u').test(time.closest('a')?.pathname ?? '')));
-  if(!article) return null;
-  const original=[...article.querySelectorAll('button,[role="button"],a')].find(node=>
-    /^(show original|view original|显示原文|查看原文|原文を表示|原文を読む|顯示原文)$/iu.test(node.innerText.trim()));
-  const more=[...article.querySelectorAll('[data-testid="tweet-text-show-more-link"]')].find(node=>
-    !node.getAttribute('href') || node.pathname===location.pathname);
-  if(prepare && (original || more)) {
-    (original || more).click();
+// Self-contained because Chrome and Playwright serialize this function into the X page.
+export function postDocument({id, action, value=''}) {
+  const notFound = action === 'translate' ? {clicked:false,beforeText:''} : null;
+  if (!/^\d{1,19}$/u.test(id) || !location.pathname.replace(/\/$/u,'').endsWith('/status/'+id)) return notFound;
+  const own = (article, selector) => [...article.querySelectorAll(selector)]
+    .filter(node => node.closest('article,[role="article"]') === article);
+  const statusPath = new RegExp('^/(?:[a-zA-Z0-9_]{1,15}/status|i/web/status)/'+id+'/?$','u');
+  const historyPath = new RegExp('^/(?:[a-zA-Z0-9_]{1,15}/status|i/web/status)/'+id+'/history/?$','u');
+  const matches = [...document.querySelectorAll('article,[role="article"]')].flatMap(article =>
+    own(article,'a[href]').filter(link => link.origin === location.origin &&
+      (statusPath.test(link.pathname) || historyPath.test(link.pathname)))
+      .map(link => {
+        const clock = link.querySelector('time,[datetime]');
+        const label = (link.getAttribute('title') || link.innerText || '').trim();
+        const dated = /\d{1,2}:\d{2}|\d{4}年/u.test(label);
+        const history = historyPath.test(link.pathname);
+        const rank = history ? (clock || dated ? 1 : 0)
+          : clock ? 4 : link.getAttribute('aria-current') === 'page' ? 3 : dated ? 2 : 0;
+        return {article,link,clock,label,history,rank};
+      }).filter(match => match.rank > 0));
+  matches.sort((a,b) => b.rank-a.rank);
+  const target=matches[0];
+  if (!target || matches.some(match => match.rank===target.rank && match.article!==target.article)) return notFound;
+  const {article,link,clock,label,history}=target;
+  const classic=own(article,'[data-testid="tweetText"]');
+  const texts=classic.length ? classic : own(article,'[dir="auto"][lang], [data-post-text][lang]');
+  const textNode=texts[0];
+  const text=textNode?.innerText.trim() ?? '';
+  const buttons=own(article,'button,[role="button"],a');
+  const originalPattern=/^(show original|view original|显示原文|查看原文|原文を表示|原文を読む|顯示原文)$/iu;
+  const original=buttons.find(node=>originalPattern.test(node.innerText.trim()));
+  const raw=article.getBoundingClientRect();
+  const box=()=>{
+    const bounds=article.getBoundingClientRect();
+    const actionBar=own(article,'[role="group"]').find(group=>
+      group.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="retweet"]'));
+    const reply=buttons.find(node=>/(?:^|[.。]\s*)(?:Reply|回复|回覆|返信)$/iu.test(node.getAttribute('aria-label') ?? ''));
+    const cutoff=(actionBar ?? reply)?.getBoundingClientRect().top-bounds.top;
+    const height=cutoff>=120 && cutoff<bounds.height ? Math.ceil(cutoff) : bounds.height;
+    return {x:bounds.x+scrollX,y:bounds.y+scrollY,width:bounds.width,height};
+  };
+  if (!raw.width || !raw.height) return notFound;
+
+  if (action === 'translate') {
+    const pattern=/(translate\s+(?:post|tweet|with\s+grok)|翻译帖子|翻译推文|翻译此帖|查看翻译|翻譯貼文|翻譯推文|ポストを翻訳|由\s*grok\s*翻译)/iu;
+    const button=buttons.find(node=>{
+      if(node.tagName==='A' && /^https?:/i.test(node.getAttribute('href') || '')) return false;
+      const label=(node.innerText || node.getAttribute('aria-label') || '').replace(/\s+/gu,' ').trim();
+      return Boolean(label && label.length<=28 && pattern.test(label));
+    });
+    button?.click();
+    return {clicked:Boolean(button),beforeText:text};
+  }
+  if (action === 'translated') {
+    const latest=texts.at(-1)?.innerText.trim() ?? '';
+    const changed=Boolean(latest && latest!==value);
+    if (!original && !changed) return null;
+    return {translatedText:changed ? latest : '',box:box()};
+  }
+  if (action === 'apply-chinese') {
+    if (!value || !textNode) return null;
+    textNode.innerText=value;
+    textNode.setAttribute('lang','zh-CN');
+    return {box:box()};
+  }
+
+  const more=buttons.find(node=>{
+    const samePost=!node.getAttribute('href') || statusPath.test(node.pathname ?? '');
+    return samePost && (node.matches('[data-testid="tweet-text-show-more-link"]') ||
+      (textNode?.contains(node) && /^(show more|read more|显示更多|展开更多|顯示更多|もっと見る)$/iu.test(node.innerText.trim())));
+  });
+  if (original || more) {
+    if (action === 'prepare') (original || more).click();
     return null;
   }
-  if(original || more) return null;
-  const time=[...article.querySelectorAll('time')].find(t=>
-    new RegExp('/status/'+id+'/?$','u').test(t.closest('a')?.pathname ?? ''));
-  const text=article.querySelector('[data-testid="tweetText"]');
-  const name=article.querySelector('[data-testid="User-Name"] a');
-  const raw=article.getBoundingClientRect();
-  let height=raw.height;
-  const actionBar=[...article.querySelectorAll('[role="group"]')].find(group=>
-    group.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="retweet"]'));
-  if(actionBar) {
-    const trimmed=actionBar.getBoundingClientRect().top-raw.top;
-    if(trimmed>=120 && trimmed<height) height=Math.ceil(trimmed);
+
+  const media=own(article,'[data-testid="tweetPhoto"] img, [data-testid="videoPlayer"], a[href*="/photo/"] img, img[src*="pbs.twimg.com/media/"], video');
+  if (!text && !media.length) return null;
+  const visibleDate=label.split(/\s*[·・]\s*/u).reverse().join(' ');
+  // An edit-history link displays the last edit, not when the post was created.
+  const timestamp=history ? NaN : Date.parse(clock?.getAttribute('datetime') || visibleDate);
+  // Snowflake IDs encode creation time. Older, short IDs need an actual page timestamp.
+  const snowflake=id.length>=17 ? Number((BigInt(id)>>22n)+1288834974657n) : NaN;
+  const date=Number.isFinite(timestamp) ? timestamp : snowflake;
+  if (!Number.isFinite(date)) return null;
+  const authorPath='/'+link.pathname.split('/')[1];
+  const author=own(article,'[data-testid="User-Name"] a').find(node=>node.innerText.trim()) ??
+    own(article,'a[href]').find(node=>node.pathname===authorPath && /^[^@]/u.test(node.innerText.trim()));
+  if (action==='prepare') {
+    const media=classic.length ? own(article,'[data-testid="tweetPhoto"] img') :
+      own(article,'a[href*="/photo/"] img, img[src*="pbs.twimg.com/media/"]');
+    for (const image of media) if(image.loading==='lazy') image.loading='eager';
   }
-  const images=[...article.querySelectorAll('[data-testid="tweetPhoto"] img')];
-  if(prepare) for(const image of images) if(image.loading==='lazy') image.loading='eager';
-  return {text:text?.innerText.trim() ?? '',language:text?.getAttribute('lang') ?? '',
-    authorName:name?.innerText.trim() ?? '',publishedAt:time?.dateTime ?? '',
-    box:{x:raw.x+scrollX,y:raw.y+scrollY,width:raw.width,height}};
+  return {text,language:textNode?.getAttribute('lang') ?? '',authorName:author?.innerText.trim() ?? '',
+    publishedAt:new Date(date).toISOString(),box:box()};
 }
 export function isChinesePost(language, text) {
   const lang = String(language ?? '').trim().toLowerCase();
@@ -42,69 +104,6 @@ export function isChinesePost(language, text) {
   const han = (body.match(/\p{Script=Han}/gu) ?? []).length;
   const latin = (body.match(/[A-Za-z]/gu) ?? []).length;
   return han >= 4 && han >= latin;
-}
-export function clickTranslatePost(id) {
-  if (!new RegExp('/status/' + id + '/?$', 'u').test(location.pathname)) return { clicked: false, beforeText: '' };
-  const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
-  const article = articles.find(node => [...node.querySelectorAll('time')].some(time =>
-    new RegExp('/status/' + id + '/?$', 'u').test(time.closest('a')?.pathname ?? '')));
-  if (!article) return { clicked: false, beforeText: '' };
-  const beforeText = article.querySelector('[data-testid="tweetText"]')?.innerText.trim() ?? '';
-  const pattern = /(translate\s+(?:post|tweet|with\s+grok)|翻译帖子|翻译推文|翻译此帖|查看翻译|翻譯貼文|翻譯推文|ポストを翻訳|由\s*grok\s*翻译)/iu;
-  const button = [...article.querySelectorAll('button,[role="button"],a')].find(node => {
-    if (node.tagName === 'A' && /^https?:/i.test(node.getAttribute('href') || '')) return false;
-    const label = (node.innerText || node.getAttribute('aria-label') || '').replace(/\s+/gu, ' ').trim();
-    return Boolean(label && label.length <= 28 && pattern.test(label));
-  });
-  if (!button) return { clicked: false, beforeText };
-  button.click();
-  return { clicked: true, beforeText };
-}
-export function inspectTranslatedPost(id, beforeText = '') {
-  if (!new RegExp('/status/' + id + '/?$', 'u').test(location.pathname)) return null;
-  const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
-  const article = articles.find(node => [...node.querySelectorAll('time')].some(time =>
-    new RegExp('/status/' + id + '/?$', 'u').test(time.closest('a')?.pathname ?? '')));
-  if (!article) return null;
-  const texts = [...article.querySelectorAll('[data-testid="tweetText"]')]
-    .map(node => node.innerText.trim()).filter(Boolean);
-  const hasToggle = [...article.querySelectorAll('button,[role="button"],a,span')].some(node =>
-    /^(show original|view original|显示原文|查看原文|原文を表示|顯示原文|translated from|translated by|翻译自|由.+翻译)/iu.test((node.innerText || '').trim()));
-  const latest = texts[texts.length - 1] ?? '';
-  const changed = Boolean(latest && latest !== beforeText) || texts.length > 1;
-  if (!hasToggle && !changed) return null;
-  const raw = article.getBoundingClientRect();
-  let height = raw.height;
-  const actionBar = [...article.querySelectorAll('[role="group"]')].find(group =>
-    group.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="retweet"]'));
-  if (actionBar) {
-    const trimmed = actionBar.getBoundingClientRect().top - raw.top;
-    if (trimmed >= 120 && trimmed < height) height = Math.ceil(trimmed);
-  }
-  return {
-    translatedText: changed ? latest : '',
-    box: { x: raw.x + scrollX, y: raw.y + scrollY, width: raw.width, height },
-  };
-}
-export function applyChineseText(id, zhText) {
-  if (!zhText || !new RegExp('/status/' + id + '/?$', 'u').test(location.pathname)) return null;
-  const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
-  const article = articles.find(node => [...node.querySelectorAll('time')].some(time =>
-    new RegExp('/status/' + id + '/?$', 'u').test(time.closest('a')?.pathname ?? '')));
-  if (!article) return null;
-  const textNode = article.querySelector('[data-testid="tweetText"]');
-  if (!textNode) return null;
-  textNode.innerText = zhText;
-  textNode.setAttribute('lang', 'zh-CN');
-  const raw = article.getBoundingClientRect();
-  let height = raw.height;
-  const actionBar = [...article.querySelectorAll('[role="group"]')].find(group =>
-    group.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="retweet"]'));
-  if (actionBar) {
-    const trimmed = actionBar.getBoundingClientRect().top - raw.top;
-    if (trimmed >= 120 && trimmed < height) height = Math.ceil(trimmed);
-  }
-  return { box: { x: raw.x + scrollX, y: raw.y + scrollY, width: raw.width, height } };
 }
 export function scrollPost(y) {
   window.scrollTo({top:y,behavior:'instant'});
