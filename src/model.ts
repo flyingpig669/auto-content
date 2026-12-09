@@ -1,11 +1,14 @@
 import { z } from 'zod';
+import { MAX_DOUYIN_TOPICS } from './douyin-caption-text.js';
+export { MAX_DOUYIN_TOPICS, limitDouyinTopics } from './douyin-caption-text.js';
 
 export const accountName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/);
 const id = z.string().uuid();
 const path = z.string().min(1).max(4096);
 const text = z.string().trim().min(1).max(20000);
 const title = z.string().trim().min(1).max(1000);
-const topics = z.array(z.string().trim().regex(/^[^#\s]+$/u).max(100)).max(30).default([]);
+export const topicLimitMessage = `抖音发布话题最多 ${MAX_DOUYIN_TOPICS} 个。`;
+const topics = z.array(z.string().trim().regex(/^[^#\s]+$/u).max(100)).max(MAX_DOUYIN_TOPICS, topicLimitMessage).default([]);
 export const musicConfig = z.strictObject({
   mode: z.enum(['none', 'history_random', 'playlist_random', 'recommended', 'hot_random', 'favorite_random', 'search']).default('history_random'),
   keyword: z.string().trim().max(80).optional(),
@@ -61,8 +64,9 @@ export const tools = {
   douyin_submit: { description: '执行已经确认的发布、改期或取消，并回查结果。', schema: z.strictObject({
     submissionId: id,
   }) },
-  douyin_works: { description: '查询账号的创作者中心作品与本地任务。', schema: z.strictObject({
+  douyin_works: { description: '查询抖音作品与本机任务。source 为 local 时只读本机数据库，platform 时只查创作者中心。', schema: z.strictObject({
     account: accountName, page: z.number().int().min(1).max(20).default(1),
+    source: z.enum(['local', 'platform']).optional(),
   }) },
   douyin_job: { description: '读取发布或变更任务。refresh 为 true 时通过作品管理回查，无任何重发。', schema: z.strictObject({
     submissionId: id, refresh: z.boolean().default(false),
@@ -223,7 +227,19 @@ export type Operation = Publish | Change;
 export type State = 'preview' | 'confirmed' | 'queued' | 'running' | 'submitted' |
   'scheduled' | 'reviewing' | 'published' | 'failed' | 'blocked' | 'missed' | 'unknown' |
   'cancelled' | 'updated';
-export type Evidence = { before?: string[]; workId?: string; receipt?: string; work?: Work };
+export const manualPublicationResult = z.strictObject({
+  result: z.enum(['published', 'not_published']),
+  note: z.string().trim().max(500).optional(),
+  workUrl: z.url({ protocol: /^https$/u, hostname: /^(?:www\.|creator\.)?douyin\.com$/u })
+    .refine(url => {
+      const parsed = URL.parse(url);
+      return parsed && !parsed.username && !parsed.password && !parsed.port &&
+        /^\/(?:video|note)\/\d+\/?$/u.test(parsed.pathname);
+    }, '请输入带作品 ID 的抖音作品链接。')
+    .optional(),
+});
+export type ManualPublicationReview = z.infer<typeof manualPublicationResult> & { reviewedAt: number };
+export type Evidence = { manualReview?: ManualPublicationReview; before?: string[]; workId?: string; receipt?: string; work?: Work };
 export type Job = {
   id: string; submissionId: string | null; account: string; operation: Operation;
   state: State; dueAt: number | null; revision: number; error: string | null;

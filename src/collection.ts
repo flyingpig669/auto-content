@@ -1,10 +1,11 @@
+import { blogCaptionBody, cleanDouyinTopics as cleanTopics } from './douyin-caption-text.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { truncateUtf16 } from './automation.js';
 import type { BlogPost, BlogStudio } from './blog.js';
-import { accountName, musicConfig, UserAction } from './model.js';
+import { accountName, limitDouyinTopics, MAX_DOUYIN_TOPICS, musicConfig, topicLimitMessage, UserAction } from './model.js';
 import type { MusicConfig } from './model.js';
 import type { Archive, Archives } from './trends/archive.js';
 import { selectBilingualImages } from './trends/archive.js';
@@ -46,7 +47,7 @@ export type CollectionPublishPlan = {
   scheduledAt?: string;
 };
 
-export type CollectionStage = 'collected' | 'staging' | 'published';
+export type CollectionStage = 'collected' | 'staging' | 'dispatched' | 'published';
 export type CollectionSourceType = 'x_archive' | 'blog' | 'manual';
 
 export type CollectionItem = {
@@ -88,7 +89,7 @@ export const collectionPublishPlanSchema = z.strictObject({
 export const collectionUpdateSchema = z.strictObject({
   title: z.string().trim().min(1, '标题不能为空。').max(120).optional(),
   body: z.string().max(20_000).optional(),
-  topics: z.array(z.string().trim().min(1).max(40)).max(15).optional(),
+  topics: z.array(z.string().trim().min(1).max(40)).max(MAX_DOUYIN_TOPICS, topicLimitMessage).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
   images: z.array(collectionImageSchema).min(1, '至少保留一张图片。').max(30).optional(),
 });
@@ -103,10 +104,10 @@ const storedItemSchema = z.object({
   language: z.string().optional(),
   title: z.string(),
   body: z.string(),
-  topics: z.array(z.string()).default([]),
+  topics: z.array(z.string()).default([]).transform(limitDouyinTopics),
   tags: z.array(z.string()).default([]),
   images: z.array(collectionImageSchema).default([]),
-  stage: z.enum(['collected', 'staging', 'published']).default('collected'),
+  stage: z.enum(['collected', 'staging', 'dispatched', 'published']).default('collected'),
   publishPlan: collectionPublishPlanSchema.default({
     account: '',
     visibility: 'platform_default',
@@ -132,19 +133,18 @@ function defaultPlan(account = ''): CollectionPublishPlan {
   };
 }
 
-function cleanTopics(raw: string[]) {
-  return [...new Set(raw.map(t => t.replace(/[#\s]+/gu, '').trim().slice(0, 40)).filter(Boolean))].slice(0, 10);
+export function blogPublicationFields(post: BlogPost) {
+  const authorName = post.authorName || 'PhyAI';
+  return {
+    authorName,
+    title: truncateUtf16(post.title, 20) || 'PhyAI 原创图文',
+    body: blogCaptionBody(post.markdown, post.subtitle, post.title),
+    topics: cleanTopics([authorName, ...(post.topics ?? [])]),
+  };
 }
 
-function markdownToSummary(markdown: string, fallback: string) {
-  const plain = markdown
-    .replace(/```[\s\S]*?```/gu, ' ')
-    .replace(/---\s*page\s*---/giu, '\n')
-    .replace(/[#>*_`~]+/gu, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
-    .replace(/\n{3,}/gu, '\n\n')
-    .trim();
-  return (plain || fallback).slice(0, 2000);
+function blogImagesFor(slides: string[]): CollectionImage[] {
+  return slides.map(path => ({ path, name: basename(path), source: 'blog', enabled: true }));
 }
 
 export function resolveMusicConfig(plan: CollectionMusicPlan, libraryEnabledTitles: string[]): MusicConfig {
@@ -170,6 +170,7 @@ export function resolveMusicConfig(plan: CollectionMusicPlan, libraryEnabledTitl
 
 export class ContentCollection {
   private readonly filePath: string;
+  private revision = 0;
 
   constructor(private readonly root: string) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -200,6 +201,7 @@ export class ContentCollection {
     try {
       writeFileSync(tmp, JSON.stringify({ items }, null, 2), { mode: 0o600, flag: 'wx' });
       renameSync(tmp, this.filePath);
+      this.revision++;
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -218,22 +220,23 @@ export class ContentCollection {
     defaultAccount?: string;
     bilingualPolicy?: { imageMode?: 'auto' | 'both' | 'chinese_only' | 'original_only'; maxTotalImages?: number };
   }): Promise<CollectionItem[]> {
+    const revision = this.revision;
+    const [archiveSummaries, blogList] = await Promise.all([
+      deps.archives.list(false).catch(() => null),
+      deps.blogs.list().catch(() => null),
+    ]);
+    const archiveDetails = await Promise.all((archiveSummaries ?? []).map(summary =>
+      deps.archives.get(summary.id).catch(() => null)));
+    const liveArchiveIds = archiveSummaries && new Set(archiveSummaries.map(a => a.id));
+    const liveBlogIds = blogList && new Set(blogList.map(b => b.id));
+    // 远程或磁盘读取期间，待发状态仍可改变。合并时读取最新的本机状态。
     const items = this.read();
+    if (revision !== this.revision) return items.sort((a, b) => b.updatedAt - a.updatedAt);
     const bySource = new Map(items.map(item => [`${item.sourceType}:${item.sourceId}`, item]));
     let changed = false;
-
-    const [archiveSummaries, blogList] = await Promise.all([
-      deps.archives.list(false).catch(() => []),
-      deps.blogs.list().catch(() => []),
-    ]);
-
-    const liveArchiveIds = new Set(archiveSummaries.map(a => a.id));
-    const liveBlogIds = new Set(blogList.map(b => b.id));
-
-    for (const summary of archiveSummaries) {
-      const key = `x_archive:${summary.id}`;
-      const full = await deps.archives.get(summary.id).catch(() => null);
+    for (const full of archiveDetails) {
       if (!full) continue;
+      const key = `x_archive:${full.id}`;
       const existing = bySource.get(key);
       const isPub = Boolean(deps.publishedArchiveIds?.has(full.id));
       const desiredNames = selectBilingualImages(full, deps.bilingualPolicy);
@@ -299,25 +302,17 @@ export class ContentCollection {
       }
     }
 
-    for (const post of blogList) {
+    for (const post of blogList ?? []) {
       const key = `blog:${post.id}`;
       const existing = bySource.get(key);
-      const slidePaths = deps.blogs.slidePaths(post);
-      const blogImages: CollectionImage[] = slidePaths.map(p => ({
-        path: p,
-        name: basename(p),
-        source: 'blog',
-        enabled: true,
-      }));
+      const blogImages = blogImagesFor(deps.blogs.slidePaths(post));
       if (!existing) {
         const created = this.buildFromBlog(post, blogImages, deps.defaultAccount ?? '');
         items.unshift(created);
         bySource.set(key, created);
         changed = true;
       } else if (post.updatedAt > existing.updatedAt) {
-        existing.title = truncateUtf16(post.title, 20) || post.title.slice(0, 20);
-        existing.body = [post.subtitle, markdownToSummary(post.markdown, post.title)].filter(Boolean).join('\n\n');
-        existing.topics = cleanTopics([post.authorName, ...post.topics]);
+        Object.assign(existing, blogPublicationFields(post));
         existing.images = blogImages;
         existing.updatedAt = post.updatedAt;
         changed = true;
@@ -326,8 +321,8 @@ export class ContentCollection {
 
     // 清理源已彻底删除的失效条目
     const filtered = items.filter(item => {
-      if (item.sourceType === 'x_archive' && !liveArchiveIds.has(item.sourceId)) return false;
-      if (item.sourceType === 'blog' && !liveBlogIds.has(item.sourceId)) return false;
+      if (item.sourceType === 'x_archive' && liveArchiveIds && !liveArchiveIds.has(item.sourceId)) return false;
+      if (item.sourceType === 'blog' && liveBlogIds && !liveBlogIds.has(item.sourceId)) return false;
       return true;
     });
     if (filtered.length !== items.length) changed = true;
@@ -342,11 +337,8 @@ export class ContentCollection {
       id: `col-blog-${post.id}`,
       sourceType: 'blog',
       sourceId: post.id,
-      authorName: post.authorName || 'PhyAI',
       language: 'zh',
-      title: truncateUtf16(post.title, 20) || 'PhyAI 原创图文',
-      body: [post.subtitle, markdownToSummary(post.markdown, post.title)].filter(Boolean).join('\n\n'),
-      topics: cleanTopics([post.authorName || 'PhyAI', ...(post.topics ?? [])]),
+      ...blogPublicationFields(post),
       tags: ['原创Blog', post.authorName || 'PhyAI'],
       images,
       stage: 'collected',
@@ -356,23 +348,20 @@ export class ContentCollection {
     };
   }
 
-  upsertFromBlog(post: BlogPost, slidePaths: string[], defaultAccount = ''): CollectionItem {
+  previewFromBlog(post: BlogPost, slidePaths: string[]) {
+    return this.get(`col-blog-${post.id}`) ?? this.buildFromBlog(post, blogImagesFor(slidePaths), '');
+  }
+
+  upsertFromBlog(post: BlogPost, slidePaths: string[], defaultAccount = '', preserveEdits = false): CollectionItem {
     const items = this.read();
-    const images: CollectionImage[] = slidePaths.map(p => ({
-      path: p,
-      name: basename(p),
-      source: 'blog',
-      enabled: true,
-    }));
+    const images = blogImagesFor(slidePaths);
     const idx = items.findIndex(i => i.sourceType === 'blog' && i.sourceId === post.id);
     if (idx >= 0) {
       const prev = items[idx]!;
+      if (preserveEdits) return prev;
       const updated: CollectionItem = {
         ...prev,
-        authorName: post.authorName || 'PhyAI',
-        title: truncateUtf16(post.title, 20) || prev.title,
-        body: [post.subtitle, markdownToSummary(post.markdown, post.title)].filter(Boolean).join('\n\n'),
-        topics: cleanTopics([post.authorName || 'PhyAI', ...(post.topics ?? [])]),
+        ...blogPublicationFields(post),
         images,
         updatedAt: Date.now(),
       };
@@ -426,6 +415,18 @@ export class ContentCollection {
     target.updatedAt = Date.now();
     this.write(items);
     return target;
+  }
+
+  removeFromStaging(ids: string[], next: 'collected' | 'dispatched' = 'collected') {
+    const items = this.read();
+    const targets = items.filter(item => ids.includes(item.id) && item.stage === 'staging');
+    if (targets.length !== ids.length) throw new UserAction('有作品已移出待发，请刷新发布管理。');
+    const updatedAt = Date.now();
+    for (const target of targets) {
+      target.stage = next;
+      target.updatedAt = updatedAt;
+    }
+    this.write(items);
   }
 
   updatePlan(id: string, patch: Partial<CollectionPublishPlan>): CollectionItem {

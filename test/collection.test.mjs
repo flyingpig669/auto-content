@@ -56,6 +56,9 @@ test('ContentCollection 统一管理 Blog/X 收藏、自定义文案与图片顺
   assert.equal(updated.title, 'PhyAI 量子计算精修版');
   assert.equal(updated.images[0].path, imgC);
   assert.equal(updated.images[2].enabled, false);
+  assert.deepEqual(col.previewFromBlog(blogPost,[imgA,imgB,imgC]),updated);
+  assert.deepEqual(col.upsertFromBlog(blogPost,[imgA,imgB,imgC],'main',true),updated);
+
 
   // 3. 推送至发布管理 + 单独指定配乐库单曲与发布时间
   const staged = col.setStage(blogItem.id, 'staging', 'main');

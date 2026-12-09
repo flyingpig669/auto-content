@@ -1,0 +1,141 @@
+    <section class="screen" data-screen="blog" hidden>
+      <header class="heading">
+        <div class="blog-brand-heading">
+          <img class="blog-logo-thumb" src="/assets/phyai-logo.jpg" alt="PhyAI Logo">
+          <div>
+            <span class="eyebrow">Original Studio · PhyAI</span>
+            <h1>原创 Blog 科技图文</h1>
+            <p>与 X 采集平级的原创内容工坊：输入 Markdown 即可渲染为 1080×1440 科技风 PhyAI 品牌长图卡片，一键入队配乐发布。</p>
+          </div>
+        </div>
+      </header>
+      <div class="blog-studio">
+        <form class="panel work-form stack" id="blog-form">
+          <input type="hidden" id="blog-id">
+          <div class="panel work-form stack" id="blog-ai-box">
+            <div class="field-head">
+              <label for="blog-ai-prompt">AI 自动生成原创文案</label>
+              <span class="meta">直接输入灵感，或留空自动选题 / 结合 X 热点创作</span>
+            </div>
+            <div class="fields-grid">
+              <div>
+                <input id="blog-ai-prompt" maxlength="400" placeholder="例如：吐槽 AI 编程模型差距 / 拆解 Agent 上下文工程（可留空）">
+              </div>
+              <div>
+                <select id="blog-ai-style" aria-label="AI 文案风格">
+                  <option value="sharp_black" selected>纯黑爆款锐评（3~5 句短平快 · 易讨论）</option>
+                  <option value="points_black">纯黑干货三点体（1/2/3 结构 · 填满 9:16）</option>
+                  <option value="quantum_deep">量子深蓝硬核专栏（多页长文卡片）</option>
+                  <option value="rewrite">把下方现有正文润色改写为爆款口吻</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button type="button" class="button primary btn-xs" id="blog-ai-generate">AI 一键生成文案</button>
+              <button type="button" class="button secondary btn-xs" id="blog-ai-generate-render">生成预览并渲染卡片</button>
+              <button type="button" class="button quiet btn-xs" id="blog-ai-from-trends">搜近 24 小时 X 帖出题</button>
+            </div>
+            <div id="blog-trend-sources" hidden></div>
+          </div>
+          <div>
+            <div class="field-head">
+              <label for="blog-title">Blog 标题（留空可自动生成）</label>
+              <div class="field-head-tools">
+                <span class="char-counter" id="blog-title-counter">0 / 20（抖音封面标题）</span>
+                <button type="button" class="button secondary btn-xs" id="blog-autofill-btn">根据正文自动填写</button>
+              </div>
+            </div>
+            <input id="blog-title" maxlength="120" placeholder="留空将根据正文自动生成，或点击右侧自动填写">
+          </div>
+          <div class="fields-grid">
+            <div>
+              <label for="blog-subtitle">Blog 副标题（可选）</label>
+              <input id="blog-subtitle" maxlength="160" placeholder="例如：深度拆解推理、记忆与工具调用闭环">
+            </div>
+            <div>
+              <label for="blog-author">品牌署名</label>
+              <input id="blog-author" maxlength="40" value="PhyAI" required>
+            </div>
+            <div>
+              <label for="blog-theme">科技视觉风格</label>
+              <select id="blog-theme">
+                <option value="quantum" selected>量子深蓝（PhyAI 经典科技风）</option>
+                <option value="pure_black">黑底白字（原帖截图风）</option>
+              </select>
+            </div>
+          </div>
+          <div class="fields-grid">
+            <div>
+              <label for="blog-aspect">图片画幅尺寸</label>
+              <select id="blog-aspect">
+                <option value="9:16" selected>9:16 抖音全屏竖图（推荐）</option>
+                <option value="3:4">3:4 经典图文卡片</option>
+                <option value="1:1">1:1 方形卡片</option>
+              </select>
+            </div>
+            <div>
+              <label for="blog-scale">输出分辨率</label>
+              <select id="blog-scale">
+                <option value="2" selected>2x 超清 Retina（2160px 宽 · 推荐）</option>
+                <option value="1">1x 标准高清（1080px 宽）</option>
+              </select>
+            </div>
+            <div>
+              <label for="blog-font-size">字体大小</label>
+              <select id="blog-font-size">
+                <option value="compact">偏小（单页容纳更多字）</option>
+                <option value="standard">标准</option>
+                <option value="large" selected>大号（手机阅读更清晰 · 推荐）</option>
+                <option value="xlarge">超大号（爆款短文案冲击力）</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label for="blog-topics">Blog 话题（最多 5 个，逗号或换行分隔）</label>
+            <input id="blog-topics" maxlength="300" placeholder="AI, 量子计算, 人工智能, 科技前沿">
+          </div>
+          <div>
+            <div class="field-head" id="blog-markdown-head">
+              <label for="blog-markdown">Markdown 正文（支持标题/粗体/列表/引用/代码块，输入 ---page--- 可手动分页）</label>
+              <div class="field-head-tools">
+                <span class="char-counter" id="blog-body-count"></span>
+                <button type="button" class="button secondary btn-xs" id="blog-autofill-btn-2">自动提取标题与话题</button>
+                <button type="button" class="button quiet btn-xs" id="blog-fill-black">纯黑白字示例</button>
+                <button type="button" class="button quiet btn-xs" id="blog-fill-demo">PhyAI 科技示例</button>
+              </div>
+            </div>
+            <textarea id="blog-markdown" aria-describedby="blog-body-count" rows="12" maxlength="40000" required placeholder="## 核心观点&#10;写下你的原创洞察，系统会自动分页渲染为科技风图文卡片…"></textarea>
+          </div>
+          <div id="blog-ai-body-length"></div>
+          <div class="actions">
+            <button type="submit" class="button primary" id="blog-render-btn">渲染科技风图文卡片</button>
+            <button type="button" class="button secondary" id="blog-polish-btn" data-ai-body-edit="polish">AI 润色正文</button>
+            <button type="button" class="button secondary" data-ai-body-edit="shorten">AI 缩写正文</button>
+            <button type="button" class="button secondary" data-ai-body-edit="rewrite">AI 改写正文</button>
+            <button type="button" class="button quiet" id="blog-reset-btn">新建空白文章</button>
+          </div>
+          <p class="feedback" id="blog-feedback" role="status"></p>
+        </form>
+        <div class="panel work-form stack" id="blog-preview-panel">
+          <div class="provider-heading">
+            <h3>实时渲染预览</h3>
+            <span class="status" id="blog-preview-badge" data-state="idle">待渲染</span>
+          </div>
+          <div class="blog-slide-grid" id="blog-preview-slides">
+            <p class="result-summary">左侧填写 Markdown 并点击「渲染科技风图文卡片」，这里会展示高清 1080×1440 科技卡片预览。</p>
+          </div>
+          <p class="meta">可直接点击「一键发布」核对内容后入队配乐发布，或先收入「1.3 收藏管理」统一批量排期。</p>
+          <div class="actions">
+            <button type="button" class="button primary" id="blog-quick-publish-btn" disabled>一键发布</button>
+            <button type="button" class="button secondary" id="blog-wechat-btn" disabled>发微信公众号</button>
+            <button type="button" class="button secondary" id="blog-collect-btn" disabled>收入收藏管理</button>
+            <button type="button" class="button quiet" id="blog-open-collection">前往收藏管理</button>
+          </div>
+          <p class="feedback" id="blog-publish-feedback" role="status"></p>
+        </div>
+      </div>
+      <section class="works-section">
+        <h2>已生成的原创 Blog</h2>
+        <div class="archive-grid" id="blog-list"></div>
+      </section>
+    </section>

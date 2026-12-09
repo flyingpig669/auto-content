@@ -1,4 +1,4 @@
-import { button, el, formatTime } from './workspace-ui.js';
+import { button, el, formatTime, resultCard } from './workspace-ui.js';
 
 export function mountMusicLibrary({ api, byId, message, action, onStatusChanged }) {
   const feedback = byId('music-feedback');
@@ -54,7 +54,7 @@ export function mountMusicLibrary({ api, byId, message, action, onStatusChanged 
     };
 
     for (const track of tracks) {
-      const card = el('article', undefined, 'panel result-card');
+      const card = resultCard();
       const row = el('div', undefined, 'music-row');
       const left = el('div', undefined, 'music-row-title');
       const statusBadge = el('span', track.enabled ? '已启用' : '已停用', 'tag-badge');

@@ -18,8 +18,8 @@ import { Trends } from '../dist/trends/tools.js';
 import { WebAssets } from '../dist/web-assets.js';
 
 const samplePng = Buffer.from(
-  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000301010018dd8db00000000049454e44ae426082',
-  'hex',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWNwyDvxHwAE3gJ2bs6OYwAAAABJRU5ErkJggg==',
+  'base64',
 );
 
 test('HTTP 洋葱中间件、/api/health 与 dev 静态热加载', async t => {

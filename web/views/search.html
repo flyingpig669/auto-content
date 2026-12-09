@@ -1,0 +1,74 @@
+    <section class="screen" data-screen="search" hidden>
+      <header class="heading">
+        <div><h1>X 内容搜索</h1><p>按关键词搜索，或批量采集你筛选的原帖。</p></div>
+      </header>
+      <div class="panel x-session">
+        <div>
+          <div class="session-heading"><strong>X 账号</strong><span class="status" id="x-session-state">未检查</span></div>
+          <p class="feedback" id="x-login-result" role="status">请在专用 Chrome 窗口登录 X。</p>
+        </div>
+        <div class="actions">
+          <label for="x-browser-mode" class="browser-mode-label">搜索浏览器</label>
+          <select id="x-browser-mode"><option value="dedicated">专用 Chrome</option><option value="normal">常用 Chrome</option></select>
+          <button class="button primary" id="x-login" type="button">打开 X 登录窗口</button>
+          <button class="button secondary" id="x-session-check" type="button">检查登录状态</button>
+        </div>
+      </div>
+      <form class="panel work-form" id="search-form">
+        <label for="search-terms">关键词</label>
+        <textarea id="search-terms" name="terms" aria-describedby="search-term-preview" rows="2" required maxlength="700" placeholder="每行一个关键词，逐词搜索并合并结果"></textarea>
+        <p class="meta" id="search-term-preview"></p>
+        <div class="fields-grid search-options">
+          <fieldset class="time-range">
+            <legend>发布时间</legend>
+            <div class="range-options">
+              <label><input type="radio" name="hours" value="6"><span>最近 6 小时</span></label>
+              <label><input type="radio" name="hours" value="12"><span>最近 12 小时</span></label>
+              <label><input type="radio" name="hours" value="24" checked><span>最近 24 小时</span></label>
+            </div>
+          </fieldset>
+          <div><label for="search-sort">排序</label><select id="search-sort" name="sort"><option value="hot">样本热度</option><option value="latest">最新发布</option><option value="top">X 热门顺序</option></select></div>
+          <div><label for="search-min">最低互动数</label><input id="search-min" name="minEngagement" type="number" min="0" max="1000000000" value="0" required></div>
+          <div><label for="search-language">语言</label><select id="search-language" name="language"><option value="">全部</option><option value="zh">中文</option><option value="en">英文</option><option value="ja">日语</option></select></div>
+          <div><label for="search-concurrency">并发标签页</label><select id="search-concurrency" name="concurrency"><option value="1">1 个</option><option value="2" selected>最多 2 个</option><option value="3">最多 3 个</option></select></div>
+          <div><label for="search-limit">返回条数</label><select id="search-limit" name="limit"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option></select></div>
+        </div>
+        <details class="search-advanced">
+          <summary>高级筛选</summary>
+          <div class="fields-grid search-options">
+            <div><label for="search-excluded">排除词（每行一个）</label><textarea id="search-excluded" name="excludeKeywords" rows="2" maxlength="700"></textarea></div>
+            <div><label for="search-from">发帖账号</label><input id="search-from" name="fromAccount" placeholder="@用户名" maxlength="16"></div>
+            <div><label for="search-to">接收账号</label><input id="search-to" name="toAccount" placeholder="@用户名" maxlength="16"></div>
+            <div><label for="search-likes">最低点赞数</label><input id="search-likes" name="minLikes" type="number" min="0" max="1000000000"></div>
+            <div><label for="search-reposts">最低转发数</label><input id="search-reposts" name="minReposts" type="number" min="0" max="1000000000"></div>
+            <div><label for="search-replies">最低回复数</label><input id="search-replies" name="minReplies" type="number" min="0" max="1000000000"></div>
+            <div><label for="search-media">媒体类型</label><select id="search-media" name="media"><option value="">全部</option><option value="images">图片</option><option value="videos">视频</option><option value="media">图片或视频</option><option value="links">外链</option></select></div>
+          </div>
+          <div class="search-checks">
+            <label><input type="checkbox" name="excludeReplies">排除回复</label>
+            <label><input type="checkbox" name="excludeReposts">排除转发</label>
+            <label><input type="checkbox" name="excludeLinks">排除外链</label>
+          </div>
+        </details>
+        <div class="actions">
+          <button type="submit" class="button primary">搜索 X</button>
+          <button type="button" class="button secondary" id="search-save-profile">保存为全自动搜索条件</button>
+        </div>
+        <p id="search-feedback" class="feedback" role="status"></p>
+      </form>
+      <form class="panel work-form" id="x-batch-form">
+        <h2>用户筛选 · 批量采集</h2>
+        <div>
+          <label for="x-batch-links">X 原帖链接</label>
+          <textarea id="x-batch-links" rows="3" maxlength="25000" required
+            aria-describedby="x-batch-help" placeholder="https://x.com/用户名/status/帖子ID"></textarea>
+          <p class="meta" id="x-batch-help">粘贴你选好的原帖，每行一条，每批最多 50 条。使用上方选中的 Chrome 截图入库。</p>
+        </div>
+        <div class="actions">
+          <button class="button primary" type="submit">批量截图入库</button>
+        </div>
+        <p class="feedback" id="x-batch-feedback" role="status"></p>
+        <ul class="result-summary" id="x-batch-results" hidden></ul>
+      </form>
+      <div class="results" id="search-results"></div>
+    </section>

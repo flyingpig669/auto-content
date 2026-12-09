@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PublishQueue } from '../dist/queue.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -54,6 +57,7 @@ test('发布队列：FIFO 串行防冲突、支持取消排队、失败重试与
   const retriedItem = snap2.items.find(item => item.id === retried.id);
   assert.equal(retriedItem.status, 'completed');
   assert.equal(retriedItem.message, '重试后成功');
+  assert.throws(() => queue.retry(t3.id), /已有重试任务/);
 
   // 清理全部已结束任务
   const cleared = queue.clearFinished();
@@ -145,4 +149,78 @@ test('提交结果待核对时，禁止队列自动与手动重发', async () =>
   assert.equal(attempts, 1);
   assert.equal(queue.snapshot().items[0].submissionId, 'original');
   assert.throws(() => queue.retry(task.id), /回查原发布记录/);
+  assert.equal(queue.clearFinished().removed, 0);
+  assert.equal(queue.snapshot().items.length, 1);
+});
+
+test('发布成功回执仍待核实的收藏任务在重启后保留', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'hub-pending-receipt-'));
+  t.after(() => rm(root, { recursive:true, force:true }));
+  const queue = new PublishQueue({ root });
+  const task = queue.enqueue({ kind:'direct_publish', title:'回执待核实', account:'main', collectionId:'item-1' }, async () => ({
+    submissionId:'original-receipt',
+    publication:{state:'submitted',mode:'now',scheduledAtBeijing:null,message:null,receipt:'发布成功'},
+  }));
+  for (let i=0; i<30 && queue.snapshot().counts.active; i++) await sleep(10);
+  const restarted = new PublishQueue({ root });
+  const restored = restarted.snapshot().items[0];
+  assert.equal(restored.requiresReview,true);
+  assert.equal(restored.publication.receipt,'发布成功');
+  assert.throws(() => restarted.retry(task.id), /回查原发布记录/);
+  assert.equal(restarted.clearFinished().removed,0);
+  restarted.recordPublicationLookup('original-receipt',
+    {state:'published',mode:'now',scheduledAtBeijing:null,message:null,receipt:'发布成功'},null);
+  assert.equal(restarted.snapshot().items[0].requiresReview,false);
+  assert.equal(new PublishQueue({ root }).snapshot().items.length,0);
+});
+
+test('确定性配置失败只执行一次，重启后可退回待发或清理单条记录', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'hub-failed-queue-'));
+  t.after(() => rm(root, { recursive:true, force:true }));
+  const queue = new PublishQueue({ root, maxAutoRetries:2 });
+  let attempts = 0;
+  const created = queue.enqueue({ kind:'direct_publish', title:'超长文案', account:'main', collectionId:'item-1' }, async () => {
+    attempts++;
+    throw new Error('页面未完整保留填写内容（写入 1731 字，页面保留 1001 字）');
+  });
+  for (let i=0; i<30 && queue.snapshot().counts.active; i++) await sleep(10);
+  assert.equal(attempts,1);
+  assert.equal(queue.snapshot().items[0].failureAction,'caption');
+  assert.throws(()=>queue.retry(created.id),/修正配置/);
+  const restarted = new PublishQueue({ root });
+  assert.equal(restarted.snapshot().items[0].restored,true);
+  restarted.returnFailedCollection(created.id,id=>assert.equal(id,'item-1'));
+  assert.throws(()=>restarted.returnFailedCollection(created.id,()=>assert.fail()),/无法退回待发/);
+  assert.equal(new PublishQueue({ root }).snapshot().items[0].returnedToStaging,true);
+  restarted.removeFailed(created.id);
+  assert.equal(new PublishQueue({ root }).snapshot().items.length,0);
+});
+
+test('可删除暂停的排队任务和已在检查点暂停的任务', async () => {
+  const queue = new PublishQueue({ maxAutoRetries: 2, retryDelayMs: 20 });
+  queue.setPaused(true);
+  let removedTaskRan = false;
+  const held = queue.enqueue({ kind: 'direct_publish', title: '暂停中的排队任务', account: 'main' }, async () => {
+    removedTaskRan = true;
+    return {};
+  });
+  queue.deletePaused(held.id);
+  const verifying = queue.enqueue({ kind: 'direct_publish', title: '等待验证码', account: 'main' }, async ctx => {
+    await ctx.checkpoint('请完成验证码', 'main');
+    removedTaskRan = true;
+    return {};
+  });
+  let nextTaskRan = false;
+  const next = queue.enqueue({ kind: 'direct_publish', title: '后续任务', account: 'main' }, async () => {
+    nextTaskRan = true;
+    return {};
+  });
+  queue.setPaused(false);
+  assert.throws(() => queue.deletePaused(next.id), /仅可删除已暂停/);
+  assert.equal(queue.snapshot().items.find(item => item.id === verifying.id).waitingForResume, true);
+  queue.deletePaused(verifying.id);
+  for (let i = 0; i < 30 && queue.snapshot().counts.active; i++) await sleep(10);
+  assert.equal(removedTaskRan, false);
+  assert.equal(nextTaskRan, true);
+  assert.deepEqual(queue.snapshot().items.map(item => item.id), [next.id]);
 });

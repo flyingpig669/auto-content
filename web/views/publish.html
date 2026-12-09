@@ -1,0 +1,197 @@
+    <section class="screen" data-screen="publish" hidden>
+      <header class="heading">
+        <div>
+          <span class="eyebrow">3.1 Dispatch Desk</span>
+          <h1>发布管理</h1>
+          <p>接收来自「1.3 收藏管理」的待发作品：为每个作品自由挑选配乐库音乐、配置发布时间或批量错峰排期，一键进入下方实时发布队列。</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="button secondary" id="staging-go-collection">返回收藏管理</button>
+          <button type="button" class="button secondary" id="staging-go-music">去配乐管理</button>
+        </div>
+      </header>
+
+      <div class="panel work-form stack" id="staging-toolbar">
+        <div class="provider-heading">
+          <h3>待发作品配置台</h3>
+          <span class="status" id="staging-count-badge" data-state="idle">0 条待发</span>
+        </div>
+        <div class="fields-grid">
+          <div><label for="staging-batch-account">批量目标账号</label><select id="staging-batch-account" data-douyin-accounts></select></div>
+          <div>
+            <label for="staging-batch-music">批量配乐策略</label>
+            <select id="staging-batch-music">
+              <option value="__keep__">沿用每条作品当前配乐（不覆盖）</option>
+              <option value="__random__">全部改用配乐库已启用随机</option>
+              <option value="__none__">全部不配乐</option>
+            </select>
+          </div>
+          <div>
+            <label for="staging-dispatch-mode">排期方式</label>
+            <select id="staging-dispatch-mode">
+              <option value="auto" selected>优先抖音排期（2小时内自动本机定时）</option>
+              <option value="local">全部本机定时排期</option>
+            </select>
+          </div>
+        </div>
+        <div class="fields-grid">
+          <div>
+            <label for="staging-start-at">起始排期时间（北京时间，留空默认 15 分钟后）</label>
+            <input id="staging-start-at" type="datetime-local">
+          </div>
+          <div>
+            <label for="staging-stagger-minutes">规定发布间隔（分钟）</label>
+            <input id="staging-stagger-minutes" type="number" min="1" max="720" value="30">
+          </div>
+          <div>
+            <label>快捷间隔</label>
+            <div class="actions" id="staging-interval-presets">
+              <button type="button" class="button quiet btn-xs" data-stagger-min="15">15分钟</button>
+              <button type="button" class="button quiet btn-xs" data-stagger-min="30">30分钟</button>
+              <button type="button" class="button quiet btn-xs" data-stagger-min="60">1小时</button>
+              <button type="button" class="button quiet btn-xs" data-stagger-min="120">2小时</button>
+            </div>
+          </div>
+        </div>
+        <p class="meta" id="staging-schedule-preview">排期预览：待发配置台暂无作品。</p>
+        <div class="actions">
+          <button type="button" class="button primary" id="staging-stagger-dispatch">一键按间隔排期发布</button>
+          <button type="button" class="button secondary" id="staging-apply-stagger">仅预排错峰时间</button>
+          <button type="button" class="button secondary" id="staging-apply-now">全部设为立即发布</button>
+          <button type="button" class="button secondary" id="staging-dispatch-all">按当前配置全部入队</button>
+        </div>
+        <p class="feedback" id="staging-feedback" role="status"></p>
+      </div>
+      <div class="results" id="staging-list"></div>
+
+      <section class="works-section" id="publish-queue-panel">
+        <div class="provider-heading">
+          <h2>实时发布队列</h2>
+          <div class="actions">
+            <label for="queue-max-retries" class="meta">失败自动重试</label>
+            <select id="queue-max-retries" aria-label="失败自动重试次数">
+              <option value="0">不自动重试（共 1 次）</option>
+              <option value="1">最多重试 1 次（共 2 次）</option>
+              <option value="2" selected>最多重试 2 次（共 3 次 · 推荐）</option>
+              <option value="3">最多重试 3 次（共 4 次）</option>
+              <option value="5">最多重试 5 次（共 6 次）</option>
+            </select>
+            <button class="button secondary btn-xs" id="queue-pause" type="button" aria-pressed="false">暂停即时队列</button>
+            <a class="button secondary btn-xs" href="#works">管理本机排期</a>
+            <button class="button secondary btn-xs" id="queue-refresh" type="button">刷新队列</button>
+            <button class="button quiet btn-xs" id="queue-clear" type="button">清理已结束任务</button>
+          </div>
+        </div>
+        <div class="overview overview-4" aria-label="队列概览">
+          <article><span>正在执行</span><strong id="queue-count-running">0</strong></article>
+          <article><span>排队等待</span><strong id="queue-count-queued">0</strong></article>
+          <article><span>已完成</span><strong id="queue-count-completed">0</strong></article>
+          <article><span>失败</span><strong id="queue-count-failed">0</strong></article>
+        </div>
+        <p id="queue-feedback" class="feedback" role="status"></p>
+        <div class="results" id="queue-list"></div>
+      </section>
+
+      <details class="search-advanced" id="manual-publish-drawer">
+        <summary>手工新建作品与本地草稿（长文章 / 视频 / 手动传图）</summary>
+        <div class="panel work-form">
+          <div class="fields-grid">
+            <div><label for="publish-account">抖音账号</label><select id="publish-account" data-douyin-accounts></select></div>
+            <div><label for="publish-draft">本地草稿</label><select id="publish-draft"><option value="">新建草稿</option></select></div>
+          </div>
+          <div class="actions">
+            <button class="button secondary" id="load-drafts" type="button">刷新草稿列表</button>
+            <button class="button danger" id="delete-draft" type="button">删除当前草稿</button>
+            <button class="button danger" id="clear-drafts" type="button">一键清空草稿</button>
+          </div>
+          <p id="draft-feedback" class="feedback" role="status"></p>
+          <div id="draft-cards" class="draft-cards" hidden></div>
+        </div>
+        <form class="panel work-form stack" id="publish-form">
+          <div class="fields-grid">
+            <div><label for="publish-kind">作品类型</label><select id="publish-kind"><option value="article">长文章</option><option value="gallery">多图图文</option><option value="video">视频</option></select></div>
+            <div><label for="publish-visibility">可见范围</label><select id="publish-visibility"><option value="platform_default">页面默认</option><option value="private">仅自己可见</option><option value="friends">好友可见</option><option value="public">公开</option></select></div>
+          </div>
+          <div>
+            <div class="field-head">
+              <label for="publish-title">标题</label>
+              <div class="field-head-tools">
+                <span class="char-counter" id="publish-title-counter">0 / 20</span>
+                <button type="button" class="button quiet btn-xs" id="publish-title-trim" hidden>安全截断至 20 字</button>
+              </div>
+            </div>
+            <input id="publish-title" maxlength="1000" required>
+          </div>
+          <div data-kind="article"><label for="publish-summary">摘要（可选）</label><input id="publish-summary" maxlength="1000"></div>
+          <div>
+            <div class="field-head">
+              <label for="publish-body" id="publish-body-label">正文</label>
+              <span class="char-counter" id="publish-body-count"></span>
+            </div>
+            <textarea id="publish-body" rows="6" maxlength="20000" aria-describedby="publish-body-count"></textarea>
+          </div>
+          <div><label for="publish-topics">话题（可选，最多 5 个，每行一个）</label><textarea id="publish-topics" rows="2" maxlength="3000"></textarea></div>
+          <div data-kind="article gallery">
+            <label for="publish-images">图片</label><input id="publish-images" type="file" accept="image/*" multiple>
+            <ul class="media-list" id="image-list"></ul>
+          </div>
+          <div data-kind="video">
+            <label for="publish-video">视频文件</label><input id="publish-video" type="file" accept="video/*,.mkv">
+            <ul class="media-list" id="video-list"></ul>
+          </div>
+          <div data-kind="article video">
+            <label for="publish-cover">封面（可选）</label><input id="publish-cover" type="file" accept="image/*">
+            <ul class="media-list" id="cover-list"></ul>
+          </div>
+          <div data-kind="gallery" class="fields-grid">
+            <div>
+              <label for="publish-library-pick">从配乐库选曲</label>
+              <select id="publish-library-pick"><option value="__all__">配乐库已启用曲目随机</option></select>
+            </div>
+            <div>
+              <label for="publish-music-mode">自动配乐</label>
+              <select id="publish-music-mode">
+                <option value="playlist_random" selected>配乐库随机 / 指定单曲（推荐）</option>
+                <option value="history_random">历史作品配乐随机</option>
+                <option value="hot_random">热门榜随机</option>
+                <option value="favorite_random">我的收藏随机</option>
+                <option value="recommended">推荐榜首</option>
+                <option value="search">按关键词搜索</option>
+                <option value="none">不配乐</option>
+              </select>
+            </div>
+            <div id="publish-music-keyword-field" hidden>
+              <label for="publish-music-keyword">配乐关键词</label>
+              <input id="publish-music-keyword" maxlength="80" placeholder="例如：纯音乐 / 科技感">
+            </div>
+            <div>
+              <label for="publish-music-missing">未匹配配乐时</label>
+              <select id="publish-music-missing">
+                <option value="skip" selected>跳过配乐继续发布</option>
+                <option value="fail">暂停并报错</option>
+              </select>
+            </div>
+          </div>
+          <div data-kind="gallery" id="publish-music-playlist-field" hidden>
+            <div class="field-head">
+              <label for="publish-music-playlist">发布指定曲库（来自「配乐管理」）</label>
+              <div class="field-head-tools">
+                <button type="button" class="button quiet btn-xs" id="publish-open-music-lib">去配乐管理</button>
+                <button type="button" class="button secondary btn-xs" id="publish-sync-history-music">重新加载配乐库</button>
+              </div>
+            </div>
+            <textarea id="publish-music-playlist" rows="2" maxlength="3000"></textarea>
+          </div>
+          <div class="fields-grid">
+            <div><label for="publish-mode">发布方式</label><select id="publish-mode"><option value="now">立即发布</option><option value="auto">优先抖音排期</option><option value="local">本机排期</option></select></div>
+            <div id="publish-time-field" hidden><label for="publish-time">发布时间（北京时间）</label><input id="publish-time" type="datetime-local"></div>
+          </div>
+          <div class="actions">
+            <button class="button secondary" type="submit" value="save">保存草稿</button>
+            <button class="button primary" type="submit" value="preview">准备发布预览</button>
+            <button class="button secondary" type="submit" value="auto">一键自动直发</button>
+          </div>
+          <p id="publish-feedback" class="feedback" role="status"></p>
+        </form>
+      </details>
+    </section>

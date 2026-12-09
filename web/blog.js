@@ -1,30 +1,12 @@
-import { button, el, formatTime, openModal } from './workspace-ui.js';
+import { blogCaptionBody, cleanDouyinTopics } from './douyin-caption-text.js';
+import { button, el, externalLink, fillAccountOptions, formatTime, mediaThumbnail, modalActions, openModal, parseDouyinTopics, resultCard, splitDouyinTopics } from './workspace-ui.js';
+import { sampleChromeSearch } from './x-search.js';
 
-const segmenter = typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter('zh', { granularity: 'grapheme' }) : null;
-function truncateUtf16(text, max = 20) {
-  if (!segmenter) return text.slice(0, max).trim();
-  let out = '';
-  for (const { segment } of segmenter.segment(text)) {
-    if (out.length + segment.length > max) break;
-    out += segment;
-  }
-  return out.trim();
-}
-
-function markdownToSummary(markdown, fallback) {
-  const plain = (markdown || '')
-    .replace(/```[\s\S]*?```/gu, ' ')
-    .replace(/---\s*page\s*---/giu, '\n')
-    .replace(/[#>*_`~]+/gu, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/gu, '$1')
-    .replace(/\n{3,}/gu, '\n\n')
-    .trim();
-  return (plain || fallback || '').slice(0, 1200);
-}
+import { aiBodyEditLabels, aiBodyLengthNote, captionLimitWarning, showCaptionCount, collectionImageUrl, createAiBodyLengthFields, createTitleField, createTopicsField, dispatchModes, fillMusicOptions, fillOptions, formatBeijingInput, musicPlanFromValue, truncateUtf16, visibilityLabels } from './publishing-ui.js';
 
 const THEME_LABELS = {
   quantum: '量子深蓝',
-  pure_black: '极简纯黑白字',
+  pure_black: '黑底白字 · 原帖截图风',
 };
 
 const DEMO_PURE_BLACK = {
@@ -71,7 +53,7 @@ while (!goal.done) {
 关注 **PhyAI**，一起追踪 AI、物理与前沿计算系统的真实演进。`,
 };
 
-export function mountBlogStudio({ api, byId, message, action, onStatusChanged, queue: publishQueue }, hooks = {}) {
+export function mountBlogStudio({ api, byId, message, action, onStatusChanged, queue: publishQueue, wechat }, hooks = {}) {
   const form = byId('blog-form');
   const idInput = byId('blog-id');
   const titleInput = byId('blog-title');
@@ -85,22 +67,53 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
   const topicsInput = byId('blog-topics');
   const markdownInput = byId('blog-markdown');
   const feedback = byId('blog-feedback');
+  const trendSources = byId('blog-trend-sources');
   const previewSlides = byId('blog-preview-slides');
   const previewBadge = byId('blog-preview-badge');
   const quickPublishBtn = byId('blog-quick-publish-btn');
+  const wechatBtn = byId('blog-wechat-btn');
   const collectBtn = byId('blog-collect-btn');
   const openCollectionBtn = byId('blog-open-collection');
   const publishFeedback = byId('blog-publish-feedback');
   const list = byId('blog-list');
 
+  const aiBodyLength = createAiBodyLengthFields('blog-ai-body-length');
+  byId('blog-ai-body-length').replaceWith(aiBodyLength.fields);
+
   let currentPost = null;
   let posts = [];
+
+  wechatBtn.addEventListener('click', () => {
+    if (currentPost) void wechat.open({ type: 'blog', id: currentPost.id });
+  });
+
+  function workingCaption() {
+    return {
+      title:titleInput.value.trim(),
+      subtitle:subtitleInput.value.trim(),
+      markdown:markdownInput.value.trim(),
+      topics:splitDouyinTopics(topicsInput.value),
+      author:authorInput.value.trim() || 'PhyAI',
+    };
+  }
+
+  function countBlogCaption(counter, { title, subtitle, markdown, author, topics }) {
+    return showCaptionCount(counter, blogCaptionBody(markdown, subtitle, title), cleanDouyinTopics([author, ...topics]));
+  }
+
+  function updateBodyCount() {
+    countBlogCaption(byId('blog-body-count'), workingCaption());
+  }
+  for (const input of [markdownInput, subtitleInput, authorInput, topicsInput]) {
+    input.addEventListener('input', updateBodyCount);
+  }
 
   function updateTitleCounter() {
     if (!titleCounter || !titleInput) return;
     const len = titleInput.value.trim().length;
     titleCounter.textContent = `${len} / 20（抖音封面标题，超长将安全截断）`;
     titleCounter.dataset.over = String(len > 20);
+    updateBodyCount();
   }
   titleInput?.addEventListener('input', updateTitleCounter);
 
@@ -110,6 +123,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     previewSlides.replaceChildren();
     const ready = Boolean(post?.slides?.length);
     if (quickPublishBtn) quickPublishBtn.disabled = !ready;
+    wechatBtn.disabled = !ready;
     if (collectBtn) collectBtn.disabled = !ready;
     if (!ready) {
       if (previewBadge) {
@@ -129,16 +143,9 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
       : '1080×1440';
     for (const [idx, slide] of post.slides.entries()) {
       const url = `/api/blogs/${encodeURIComponent(post.id)}/slide/${encodeURIComponent(slide)}?v=${cacheBust}`;
-      const a = el('a', undefined, 'blog-slide-card');
-      a.href = url;
-      a.target = '_blank';
-      a.rel = 'noopener';
-      const img = el('img');
-      img.src = url;
-      img.alt = `${post.title} 第 ${idx + 1} 页`;
-      img.loading = 'lazy';
-      a.append(img, el('span', `第 ${String(idx + 1).padStart(2, '0')} / ${String(post.slides.length).padStart(2, '0')} 页 · ${resLabel}`));
-      previewSlides.append(a);
+      previewSlides.append(mediaThumbnail(url,
+        `第 ${String(idx + 1).padStart(2, '0')} / ${String(post.slides.length).padStart(2, '0')} 页 · ${resLabel}`,
+        `${post.title} 第 ${idx + 1} 页`, 'blog-slide-card'));
     }
   }
 
@@ -154,6 +161,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     if (fontSizeInput) fontSizeInput.value = post.fontSize || 'large';
     topicsInput.value = (post.topics ?? []).join(', ');
     markdownInput.value = post.markdown || '';
+    showTrendSources();
     updateTitleCounter();
     renderPreview(post);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -167,7 +175,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
       return;
     }
     for (const post of posts) {
-      const card = el('article', undefined, 'panel result-card archive-card');
+      const card = resultCard('archive-card');
       const head = el('header');
       head.append(el('strong', post.title), el('span', formatTime(new Date(post.updatedAt).toISOString()), 'meta'));
       const badges = el('div', undefined, 'badge-row');
@@ -182,16 +190,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
       if (post.slides?.length) {
         const strip = el('div', undefined, 'archive-strip');
         const firstUrl = `/api/blogs/${encodeURIComponent(post.id)}/slide/${encodeURIComponent(post.slides[0])}?v=${post.updatedAt}`;
-        const thumb = el('a', undefined, 'archive-thumb');
-        thumb.href = firstUrl;
-        thumb.target = '_blank';
-        thumb.rel = 'noopener';
-        const img = el('img');
-        img.src = firstUrl;
-        img.alt = post.title;
-        img.loading = 'lazy';
-        thumb.append(img, el('span', `封面 · 共 ${post.slides.length} 张`));
-        strip.append(thumb);
+        strip.append(mediaThumbnail(firstUrl,`封面 · 共 ${post.slides.length} 张`,post.title));
         card.append(strip);
       }
       const actions = el('div', undefined, 'actions');
@@ -199,6 +198,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
       rowFeedback.setAttribute('role', 'status');
       actions.append(
         button('一键发布', () => void openQuickPublishConfirm(post), 'primary'),
+        button('发微信公众号', () => void wechat.open({ type: 'blog', id: post.id }), 'secondary'),
         button('编辑与预览', () => loadIntoEditor(post), 'secondary'),
         button('收入收藏管理', () => action(actions, rowFeedback, async () => {
           await api('/api/collection/from-blog', { blogId: post.id });
@@ -240,6 +240,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     themeInput.value = 'pure_black';
     topicsInput.value = DEMO_PURE_BLACK.topics;
     markdownInput.value = DEMO_PURE_BLACK.markdown;
+    showTrendSources();
     updateTitleCounter();
     message(feedback, '已填充极简纯黑白字文案示例，点击「渲染科技风图文卡片」即可生成抖音纯黑底白字图。');
   });
@@ -252,6 +253,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     themeInput.value = 'quantum';
     topicsInput.value = DEMO_BLOG.topics;
     markdownInput.value = DEMO_BLOG.markdown;
+    showTrendSources();
     updateTitleCounter();
     message(feedback, '已填充 PhyAI 科技示例，点击「渲染科技风图文卡片」即可生成高清图片。');
   });
@@ -263,6 +265,8 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     authorInput.value = 'PhyAI';
     topicsInput.value = '';
     markdownInput.value = '';
+    aiBodyLength.reset();
+    showTrendSources();
     updateTitleCounter();
     renderPreview(null);
     message(feedback, '');
@@ -271,95 +275,187 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
   const aiPromptInput = byId('blog-ai-prompt');
   const aiStyleInput = byId('blog-ai-style');
 
+  function showTrendSources(context) {
+    trendSources.replaceChildren();
+    trendSources.hidden = !context;
+    if (!context) return;
+    const searched = context.keywordResults.filter(item => item.matches !== null);
+    trendSources.append(el('p', `供 AI 参考的 X 原帖 · 最近 ${context.hours} 小时 · 已查询 ${searched.length}/${context.keywordResults.length} 个关键词`, 'result-summary'));
+    trendSources.append(el('p', `${searched.map(item => item.keyword).join('、')}。 ${context.basis}`, 'result-summary'));
+    const list = el('ul');
+    const format = new Intl.NumberFormat('zh-CN');
+    for (const post of context.posts) {
+      const link = externalLink(`@${post.author} · ${formatTime(post.publishedAt)} · ${format.format(post.engagement)} 次可读取互动`,
+        post.url, ['x.com', 'twitter.com']);
+      if (link) {
+        const item = el('li');
+        item.append(link);
+        list.append(item);
+      }
+    }
+    trendSources.append(list);
+  }
+
+  function previewAiDraft({ heading, draft, caption, original, originalId, label, showMetadata = false, apply }) {
+    const { dialog, body } = openModal(heading,{size:'editor'});
+    const target = el('p', aiBodyLengthNote(draft.markdown.length, draft.bodyLength), 'meta');
+    const count = el('p', '', 'char-counter');
+    const status = el('p', '', 'feedback');
+    status.setAttribute('role', 'status');
+    const preview = el('textarea');
+    preview.rows = 12;
+    preview.setAttribute('aria-label', 'AI 正文预览');
+    preview.value = draft.markdown;
+    const refresh = () => countBlogCaption(count, { ...caption, markdown:preview.value.trim() });
+    preview.addEventListener('input', () => {
+      refresh();
+      message(status, '');
+    });
+    refresh();
+    if (showMetadata) {
+      body.append(el('strong', caption.title));
+      if (caption.subtitle) body.append(el('p', caption.subtitle));
+      if (caption.topics.length) body.append(el('p', caption.topics.map(topic => `#${topic}`).join(' '), 'meta'));
+    }
+    const accept = button(label, () => action(body, status, async () => {
+      if (idInput.value !== originalId || JSON.stringify(workingCaption()) !== JSON.stringify(original)) {
+        throw new Error('编辑器内容已经变更，请对当前内容重新生成。');
+      }
+      const warning = captionLimitWarning(refresh());
+      if (warning) throw new Error(warning);
+      const markdown = preview.value.trim();
+      dialog.close();
+      await action(form, feedback, () => apply(markdown));
+      return { message:'' };
+    }), 'primary');
+    body.append(target, count, preview, status, modalActions(accept, button('保留原文', () => dialog.close())));
+  }
+
   async function runAiGenerate({ fromTrends = false, autoRender = false } = {}) {
     const style = aiStyleInput?.value || 'sharp_black';
     const prompt = aiPromptInput?.value.trim() || '';
-    const existingMarkdown = markdownInput.value.trim();
+    const original = workingCaption();
+    const originalId = idInput.value;
+    const existingMarkdown = original.markdown;
+    const bodyLength = aiBodyLength.read();
+    if (fromTrends && style === 'rewrite') {
+      throw new Error('请先选择一种原创文案风格，再使用 X 热点出题。');
+    }
     if (style === 'rewrite' && !existingMarkdown) {
       throw new Error('请先在下方正文框输入要润色改写的草稿内容。');
     }
+    const browserMode = byId('x-browser-mode').value;
+    let trendSample;
     message(feedback, fromTrends
-      ? '正在读取近期 X 热点并由大模型创作原创文案…'
+      ? '正在搜索近 24 小时的 X 原帖，随后按互动量选取资料并生成文案…'
       : style === 'rewrite'
         ? '正在由大模型润色改写当前正文…'
         : '正在由大模型创作原创文案（含标题、正文与话题）…');
+    if (fromTrends && browserMode === 'normal') {
+      const input = await api('/api/blogs/trend-query');
+      ({ sample: trendSample } = await sampleChromeSearch(api, input, {
+        onProgress: ({ finished, total, active }) => message(feedback, active.length
+          ? `正在搜索 X · ${finished}/${total} · ${active.join('、')}`
+          : `已完成 ${finished}/${total} 次 X 搜索，正在整理资料…`),
+      }));
+      message(feedback, 'X 搜索已完成，正在按互动量筛选资料并生成文案…');
+    }
     const draft = await api('/api/blogs/generate', {
       prompt,
       style,
-      authorName: authorInput.value.trim() || 'PhyAI',
+      authorName: original.author,
       existingMarkdown,
+      bodyLength,
       fromTrends,
+      ...(fromTrends ? { browserMode, trendSample } : {}),
     });
-    idInput.value = '';
-    titleInput.value = draft.title || '';
-    subtitleInput.value = draft.subtitle || '';
-    topicsInput.value = (draft.topics ?? []).join(', ');
-    markdownInput.value = draft.markdown || '';
-    if (style !== 'rewrite') {
-      if (themeInput && draft.recommendedTheme) themeInput.value = draft.recommendedTheme;
-      if (aspectInput && draft.recommendedAspect) aspectInput.value = draft.recommendedAspect;
-      if (fontSizeInput && draft.recommendedFontSize) fontSizeInput.value = draft.recommendedFontSize;
-    }
-    updateTitleCounter();
+    showTrendSources(draft.trendContext);
+    previewAiDraft({
+      heading:'预览 AI 生成文案',
+      draft,
+      caption:{ title:draft.title || '', subtitle:draft.subtitle || '', topics:draft.topics ?? [], author:original.author },
+      original,
+      originalId,
+      showMetadata:true,
+      label:autoRender ? '接受并渲染' : '接受 AI 文案',
+      async apply(markdown) {
+        idInput.value = '';
+        titleInput.value = draft.title || '';
+        subtitleInput.value = draft.subtitle || '';
+        topicsInput.value = (draft.topics ?? []).join(', ');
+        markdownInput.value = markdown;
+        renderPreview(null);
+        if (style !== 'rewrite') {
+          if (themeInput && draft.recommendedTheme) themeInput.value = draft.recommendedTheme;
+          if (aspectInput && draft.recommendedAspect) aspectInput.value = draft.recommendedAspect;
+          if (fontSizeInput && draft.recommendedFontSize) fontSizeInput.value = draft.recommendedFontSize;
+        }
+        updateTitleCounter();
 
-    if (autoRender) {
-      message(feedback, `文案已由 ${draft.model} 生成，正在渲染超清卡片…`);
-      const rendered = await api('/api/blogs/render', {
-        title: titleInput.value.trim(),
-        subtitle: subtitleInput.value.trim(),
-        authorName: authorInput.value.trim() || 'PhyAI',
-        theme: themeInput.value,
-        aspectRatio: aspectInput?.value || '9:16',
-        scale: Number(scaleInput?.value) === 1 ? 1 : 2,
-        fontSize: fontSizeInput?.value || 'large',
-        markdown: markdownInput.value.trim(),
-        topics: (topicsInput.value || '').split(/[,，\n]+/u).map(s => s.trim().replace(/^#/u, '')).filter(Boolean),
-      });
-      idInput.value = rendered.id;
-      await api('/api/collection/from-blog', { blogId: rendered.id }).catch(() => {});
-      renderPreview(rendered);
-      await load();
-      onStatusChanged?.();
-      return { message: `已由 ${draft.model} 自动生成文案并渲染 ${rendered.slides.length} 张超清卡片，可直接点击右侧「一键发布」！` };
-    }
-    return { message: `已由 ${draft.model} 生成原创文案（含标题与 ${(draft.topics ?? []).length} 个话题），可微调后点击「渲染科技风图文卡片」。` };
+        if (autoRender) {
+          message(feedback, `文案已由 ${draft.model} 生成，正在渲染超清卡片…`);
+          const rendered = await api('/api/blogs/render', {
+            title: titleInput.value.trim(),
+            subtitle: subtitleInput.value.trim(),
+            authorName: authorInput.value.trim() || 'PhyAI',
+            theme: themeInput.value,
+            aspectRatio: aspectInput?.value || '9:16',
+            scale: Number(scaleInput?.value) === 1 ? 1 : 2,
+            fontSize: fontSizeInput?.value || 'large',
+            markdown: markdownInput.value.trim(),
+            topics: parseDouyinTopics(topicsInput.value),
+          });
+          idInput.value = rendered.id;
+          await api('/api/collection/from-blog', { blogId: rendered.id }).catch(() => {});
+          renderPreview(rendered);
+          await load();
+          onStatusChanged?.();
+          return { message: `已由 ${draft.model} 自动生成文案并渲染 ${rendered.slides.length} 张超清卡片，可直接点击右侧「一键发布」！` };
+        }
+        return { message: `已由 ${draft.model} 生成原创文案（含标题与 ${(draft.topics ?? []).length} 个话题），可微调后点击「渲染科技风图文卡片」。` };
+      },
+    });
+    return { message:'请先查看 AI 文案，再决定是否接受。' };
   }
 
   byId('blog-ai-generate')?.addEventListener('click', () => action(form, feedback, () => runAiGenerate({ fromTrends: false, autoRender: false })));
   byId('blog-ai-generate-render')?.addEventListener('click', () => action(form, feedback, () => runAiGenerate({ fromTrends: false, autoRender: true })));
   byId('blog-ai-from-trends')?.addEventListener('click', () => action(form, feedback, () => runAiGenerate({ fromTrends: true, autoRender: false })));
 
-  byId('blog-polish-btn')?.addEventListener('click', () => action(form, feedback, async () => {
-    const source = markdownInput.value;
-    const articleId = idInput.value;
-    if (!source.trim()) throw new Error('请先输入要润色的正文。');
-    message(feedback, '正在由大模型润色正文…');
-    const result = await api('/api/blogs/generate', {
-      style: 'polish',
-      authorName: authorInput.value.trim() || 'PhyAI',
-      existingMarkdown: source,
+  async function editBody(mode) {
+    const label = aiBodyEditLabels[mode];
+    const original = workingCaption();
+    const originalId = idInput.value;
+    if (!original.markdown) throw new Error(`请先输入要${label}的正文。`);
+    const bodyLength = aiBodyLength.read();
+    message(feedback, `正在由大模型${label}正文…`);
+    const draft = await api('/api/blogs/generate', {
+      style:'polish',
+      bodyEdit:mode,
+      authorName:original.author,
+      existingMarkdown:original.markdown,
+      bodyLength,
     });
-    const { dialog, body } = openModal('预览润色后的正文');
-    const preview = el('textarea');
-    preview.rows = 12;
-    preview.readOnly = true;
-    preview.setAttribute('aria-label', '润色后的 Markdown 正文');
-    preview.value = result.markdown;
-    const controls = el('div', undefined, 'actions');
-    controls.append(button('应用润色', () => {
-      if (markdownInput.value !== source || idInput.value !== articleId) {
-        dialog.close();
-        message(feedback, '正文已经变更。请对当前正文重新运行 AI 润色。', true);
-        return;
-      }
-      markdownInput.value = result.markdown;
-      renderPreview(null);
-      dialog.close();
-      message(feedback, '已应用润色。可继续编辑正文或重新渲染卡片。');
-    }, 'primary'), button('保留原文', () => dialog.close(), 'secondary'));
-    body.append(preview, controls);
-    return { message: '润色完成，请核对后应用。' };
-  }));
+    previewAiDraft({
+      heading:`预览${label}后的正文`,
+      draft,
+      caption:original,
+      original,
+      originalId,
+      label:`接受${label}`,
+      apply(markdown) {
+        markdownInput.value = markdown;
+        updateBodyCount();
+        renderPreview(null);
+        return { message:`已应用${label}。可继续编辑正文或重新渲染卡片。` };
+      },
+    });
+    return { message:`${label}完成，请核对后接受。` };
+  }
+
+  for (const control of form.querySelectorAll('[data-ai-body-edit]')) {
+    control.addEventListener('click', () => action(form, feedback, () => editBody(control.dataset.aiBodyEdit)));
+  }
 
   async function runAutofill({ overwrite = true } = {}) {
     const md = markdownInput.value.trim();
@@ -406,8 +502,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
         message(feedback, '检测到标题或话题为空，正在根据正文自动补全…');
         await runAutofill({ overwrite: false }).catch(() => {});
       }
-      const topics = (topicsInput.value || '')
-        .split(/[,，\n]+/u).map(s => s.trim().replace(/^#/u, '')).filter(Boolean);
+      const topics = parseDouyinTopics(topicsInput.value);
       const payload = {
         ...(idInput.value.trim() ? { id: idInput.value.trim() } : {}),
         title: titleInput.value.trim(),
@@ -448,71 +543,45 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
       message(publishFeedback, '请先渲染生成图文卡片后再发布。', true);
       return;
     }
-    const { dialog, body } = openModal('发布前内容核对确认');
+    const { dialog, body } = openModal('发布前内容核对确认',{size:'editor'});
     body.classList.add('archive-detail');
 
     const info = el('p', '正在加载账号与配乐库…', 'feedback');
     info.setAttribute('role', 'status');
-    body.append(info);
+    const dismiss=button('关闭',()=>dialog.close(),'quiet');
+    body.append(info,dismiss);
 
-    let accounts = [];
-    let musicLib = { tracks: [], enabledTitles: [] };
-    try {
-      const [status, lib] = await Promise.all([
-        api('/api/status'),
-        api('/api/music').catch(() => ({ tracks: [], enabledTitles: [] })),
-      ]);
-      accounts = (status?.accounts ?? []).filter(a => a.handle);
-      musicLib = lib ?? { tracks: [], enabledTitles: [] };
-      message(info, '请核对下方图文卡片、标题、正文、话题与配乐，确认无误后再提交发布。');
-    } catch (error) {
-      message(info, error.message, true);
+    const metadataPromise = Promise.all([
+      api(`/api/collection/blog-preview/${encodeURIComponent(post.id)}`),
+      api('/api/status'),
+      api('/api/music').catch(() => ({ tracks: [], enabledTitles: [] })),
+    ]);
+    let metadata;
+    try { metadata = await metadataPromise; }
+    catch (error) { message(info,error.message,true); return; }
+    if(!dialog.open || !info.isConnected) return;
+    const [publication, status, musicLib]=metadata;
+    const accounts = (status?.accounts ?? []).filter(account => account.handle);
+    const activeImages=publication.images.filter(image=>image.enabled);
+    if(!activeImages.length) {
+      message(info,'当前作品没有启用的图片，请先在收藏管理中选图。',true);
+      return;
     }
-
-    // 1. 卡片预览条
+    dismiss.remove();
+    message(info,'请核对文案、图片顺序和发布设置。');
     const strip = el('div', undefined, 'archive-strip');
-    const bust = post.updatedAt || Date.now();
-    for (const [idx, slide] of post.slides.entries()) {
-      const url = `/api/blogs/${encodeURIComponent(post.id)}/slide/${encodeURIComponent(slide)}?v=${bust}`;
-      const a = el('a', undefined, 'archive-thumb');
-      a.href = url;
-      a.target = '_blank';
-      a.rel = 'noopener';
-      const img = el('img');
-      img.src = url;
-      img.alt = `${post.title} 第 ${idx + 1} 页`;
-      a.append(img, el('span', idx === 0 ? '封面（第 1 页）' : `第 ${idx + 1} 页`));
-      strip.append(a);
+    for(const [index,image] of activeImages.entries()) {
+      const url=collectionImageUrl(image.path);
+      strip.append(mediaThumbnail(url,index===0 ? '封面' : `第 ${index+1} 张`,image.name));
     }
     body.append(strip);
 
     const confirmForm = el('form', undefined, 'stack');
 
     // 2. 标题（带 20 UTF-16 计数与安全截断）
-    const titleHead = el('div', undefined, 'field-head');
-    const titleLbl = el('label', '抖音封面标题（上限 20 UTF-16 码元）');
-    titleLbl.htmlFor = 'blog-confirm-title';
-    const titleTools = el('div', undefined, 'field-head-tools');
-    const counter = el('span', '', 'char-counter');
-    const trimBtn = button('安全截断至 20 字', () => {
-      cTitle.value = truncateUtf16(cTitle.value.trim(), 20);
-      syncCounter();
-    }, 'quiet btn-xs');
-    titleTools.append(counter, trimBtn);
-    titleHead.append(titleLbl, titleTools);
-    const cTitle = el('input');
-    cTitle.id = 'blog-confirm-title';
-    cTitle.maxLength = 120;
-    cTitle.required = true;
-    cTitle.value = truncateUtf16(post.title || '', 20) || post.title || '';
-    const syncCounter = () => {
-      const len = cTitle.value.trim().length;
-      counter.textContent = `${len} / 20`;
-      counter.dataset.over = String(len > 20);
-      trimBtn.hidden = len <= 20;
-    };
-    cTitle.addEventListener('input', syncCounter);
-    syncCounter();
+    const {head:titleHead,input:cTitle}=createTitleField(
+      'blog-confirm-title','抖音封面标题（上限 20 UTF-16 码元）',truncateUtf16(publication.title,20));
+    cTitle.required=true;
 
     // 3. 正文文案
     const bodyLbl = el('label', '抖音正文文案');
@@ -521,16 +590,10 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     cBody.id = 'blog-confirm-body';
     cBody.rows = 4;
     cBody.maxLength = 20_000;
-    cBody.value = [post.subtitle, markdownToSummary(post.markdown, post.title)].filter(Boolean).join('\n\n');
+    cBody.value = publication.body;
 
     // 4. 话题
-    const topicsLbl = el('label', '发布话题（逗号或换行分隔，自动加 #）');
-    topicsLbl.htmlFor = 'blog-confirm-topics';
-    const cTopics = el('input');
-    cTopics.id = 'blog-confirm-topics';
-    cTopics.maxLength = 400;
-    const defaultTopics = [...new Set([post.authorName || 'PhyAI', ...(post.topics ?? [])].map(t => t.replace(/[#\s]+/gu, '').trim()).filter(Boolean))].slice(0, 10);
-    cTopics.value = defaultTopics.join('，');
+    const {label:topicsLbl,input:cTopics,read:readTopics}=createTopicsField('blog-confirm-topics',publication.topics);
 
     // 5. 发布账号 / 配乐 / 可见范围 / 时机
     const grid = el('div', undefined, 'fields-grid');
@@ -540,13 +603,8 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     accLbl.htmlFor = 'blog-confirm-account';
     const cAccount = el('select');
     cAccount.id = 'blog-confirm-account';
-    if (!accounts.length) {
-      cAccount.add(new Option('尚未绑定抖音账号（请先去系统设置绑定）', ''));
-    } else {
-      for (const acc of accounts) {
-        cAccount.add(new Option(`${acc.name} · ${acc.handle}`, acc.name));
-      }
-    }
+    fillAccountOptions(cAccount,accounts,{boundOnly:true});
+    if(accounts.some(account=>account.name===publication.publishPlan.account)) cAccount.value=publication.publishPlan.account;
     accWrap.append(accLbl, cAccount);
 
     const musWrap = el('div');
@@ -554,16 +612,7 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     musLbl.htmlFor = 'blog-confirm-music';
     const cMusic = el('select');
     cMusic.id = 'blog-confirm-music';
-    const enabledCount = (musicLib.enabledTitles ?? []).length;
-    cMusic.add(new Option(
-      enabledCount ? `配乐库已启用随机（${enabledCount} 首）` : '配乐库随机（暂无已启用曲目，自动跳过）',
-      '__random__',
-    ));
-    cMusic.add(new Option('不配乐', '__none__'));
-    const srcText = { history: '历史', favorite: '收藏', manual: '手动' };
-    for (const t of musicLib.tracks ?? []) {
-      cMusic.add(new Option(`♪ ${t.title}（${srcText[t.source] ?? '曲库'}）`, `track:${t.title}`));
-    }
+    fillMusicOptions(cMusic,musicLib.tracks ?? [],musicLib.enabledTitles ?? [],publication.publishPlan.music);
     musWrap.append(musLbl, cMusic);
 
     const visWrap = el('div');
@@ -571,10 +620,8 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     visLbl.htmlFor = 'blog-confirm-vis';
     const cVis = el('select');
     cVis.id = 'blog-confirm-vis';
-    cVis.add(new Option('页面默认', 'platform_default'));
-    cVis.add(new Option('公开', 'public'));
-    cVis.add(new Option('好友可见', 'friends'));
-    cVis.add(new Option('仅自己可见', 'private'));
+    fillOptions(cVis,visibilityLabels);
+    cVis.value=publication.publishPlan.visibility;
     visWrap.append(visLbl, cVis);
 
     const modeWrap = el('div');
@@ -582,24 +629,24 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
     modeLbl.htmlFor = 'blog-confirm-mode';
     const cMode = el('select');
     cMode.id = 'blog-confirm-mode';
-    cMode.add(new Option('立即发布', 'now'));
-    cMode.add(new Option('优先抖音排期（2小时内自动本机定时）', 'auto'));
-    cMode.add(new Option('本机定时排期', 'local'));
+    fillOptions(cMode,dispatchModes);
+    cMode.value=publication.publishPlan.dispatchMode;
     modeWrap.append(modeLbl, cMode);
 
     const timeWrap = el('div');
-    timeWrap.hidden = true;
+    timeWrap.hidden = cMode.value === 'now';
     const timeLbl = el('label', '定时时间（北京时间）');
     timeLbl.htmlFor = 'blog-confirm-time';
     const cTime = el('input');
     cTime.id = 'blog-confirm-time';
     cTime.type = 'datetime-local';
+    cTime.value=publication.publishPlan.scheduledAt?.slice(0,16) ?? '';
     timeWrap.append(timeLbl, cTime);
     cMode.addEventListener('change', () => { timeWrap.hidden = cMode.value === 'now'; });
 
     grid.append(accWrap, musWrap, visWrap, modeWrap);
 
-    const footer = el('div', undefined, 'actions');
+    const footer = modalActions();
     const commitBtn = el('button', '确认无误，加入发布队列', 'button primary');
     commitBtn.type = 'submit';
     commitBtn.dataset.commit = '';
@@ -615,20 +662,14 @@ export function mountBlogStudio({ api, byId, message, action, onStatusChanged, q
         const title = cTitle.value.trim();
         if (!title) throw new Error('请填写抖音封面标题。');
         const dispatchMode = cMode.value;
-        const scheduledAt = dispatchMode !== 'now' && cTime.value ? `${cTime.value.slice(0, 16)}+08:00` : null;
-        if (dispatchMode !== 'now' && !scheduledAt) throw new Error('定时发布请选择未来的北京时间。');
+        const scheduledAt = dispatchMode !== 'now' ? formatBeijingInput(cTime.value) ?? null : null;
+        if (dispatchMode !== 'now' && (!scheduledAt || Date.parse(scheduledAt)<=Date.now())) throw new Error('定时发布请选择未来的北京时间。');
 
-        const musicVal = cMusic.value;
-        const music = musicVal === '__none__'
-          ? { mode: 'none', onMissing: 'skip' }
-          : musicVal.startsWith('track:')
-            ? { mode: 'library_single', trackTitle: musicVal.slice(6), onMissing: 'fail' }
-            : { mode: 'library_random', onMissing: 'skip' };
-
-        const topics = cTopics.value.split(/[,，\n]+/u).map(s => s.trim().replace(/^#/u, '')).filter(Boolean);
+        const music = musicPlanFromValue(cMusic.value);
+        const topics = readTopics();
 
         message(info, '正在同步内容并压入实时发布队列…');
-        const colItem = await api('/api/collection/from-blog', { blogId: post.id });
+        const colItem = await api('/api/collection/from-blog', { blogId: post.id, preserveEdits:true });
         await api(`/api/collection/${encodeURIComponent(colItem.id)}/update`, {
           title,
           body: cBody.value,

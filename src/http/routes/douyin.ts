@@ -1,6 +1,9 @@
+import { publicationOutcome, publicationWorkUrl, publishDraft } from '../../publishing.js';
 import { z } from 'zod';
-import { accountName, content as contentSchema, tools, UserAction } from '../../model.js';
+import type { ContentCollection } from '../../collection.js';
+import { accountName, content as contentSchema, manualPublicationResult, tools, UserAction } from '../../model.js';
 import type { DashboardAgent } from '../../dashboard.js';
+import type { PublishQueue } from '../../queue.js';
 import type { WebAssets } from '../../web-assets.js';
 import type { HttpApp } from '../kernel.js';
 
@@ -14,27 +17,15 @@ const autoPublishSchema = z.strictObject({
 
 export function registerDouyinRoutes(
   app: HttpApp,
-  deps: { agent: DashboardAgent; assets?: WebAssets },
+  deps: { agent: DashboardAgent; assets?: WebAssets; queue: PublishQueue; collection?: ContentCollection },
 ) {
-  const { agent, assets } = deps;
+  const { agent, assets, queue, collection } = deps;
 
   app.post('/api/douyin/auto-publish', async ctx => {
     if (!assets) throw new UserAction('网页发布服务不可用。');
     const body = await ctx.body(autoPublishSchema);
     if (body.content) await assets.validate(body.content);
-    if (agent.douyin_auto_publish) {
-      ctx.json(200, await agent.douyin_auto_publish(body));
-      return;
-    }
-    let draftId = body.draftId;
-    if (body.content) {
-      const saved = await agent.douyin_save_draft({ account: body.account, draftId: body.draftId, content: body.content });
-      draftId = saved.id;
-    }
-    if (!draftId) throw new UserAction('缺少可发布的草稿或作品内容。');
-    const prepared = await agent.douyin_preview({ draftId, scheduledAt: body.scheduledAt, mode: body.mode });
-    const confirmed = await agent.douyin_confirm({ previewId: prepared.previewId });
-    ctx.json(200, await agent.douyin_submit({ submissionId: confirmed.submissionId! }));
+    ctx.json(200, await publishDraft(agent, body));
   });
 
   app.post('/api/douyin/connect', async ctx => {
@@ -104,8 +95,39 @@ export function registerDouyinRoutes(
     ctx.json(200, await agent.douyin_works(await ctx.body(tools.douyin_works.schema)));
   });
 
+  function recordJobLookup(submissionId: string, job: Awaited<ReturnType<DashboardAgent['douyin_job']>>) {
+    const url = publicationWorkUrl(job);
+    const previous = queue.snapshot().items.find(task => task.submissionId === submissionId &&
+      (task.requiresReview || task.publication?.canManuallyReview));
+    queue.recordPublicationLookup(submissionId, publicationOutcome(job), url);
+    if (job.state === 'published' && previous?.collectionId) {
+      try {
+        collection?.markPublished(previous.collectionId, url);
+      } catch {
+        return '核实结果已保存，收藏管理状态更新失败。';
+      }
+    }
+  }
+
   app.post('/api/douyin/job', async ctx => {
-    ctx.json(200, await agent.douyin_job(await ctx.body(tools.douyin_job.schema)));
+    const input = await ctx.body(tools.douyin_job.schema);
+    const job = await agent.douyin_job(input);
+    if (input.refresh && !('refreshError' in job)) {
+      const collectionWarning = recordJobLookup(input.submissionId, job);
+      if (collectionWarning) {
+        ctx.json(200, { ...job, collectionWarning });
+        return;
+      }
+    }
+    ctx.json(200, job);
+  });
+
+  app.post('/api/douyin/job/manual-result', async ctx => {
+    if (!agent.douyin_record_manual_result) throw new UserAction('当前服务无法回填人工结果。');
+    const { submissionId, ...review } = await ctx.body(manualPublicationResult.extend({ submissionId: z.uuid() }));
+    const job = await agent.douyin_record_manual_result(submissionId, review);
+    const collectionWarning = recordJobLookup(submissionId, job);
+    ctx.json(200, { job, queue: queue.snapshot(), collectionWarning });
   });
 
   app.post('/api/douyin/jobs/delete', async ctx => {

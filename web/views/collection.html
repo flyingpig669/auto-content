@@ -1,0 +1,82 @@
+    <section class="screen" data-screen="collection" hidden>
+      <header class="heading">
+        <div>
+          <span class="eyebrow">1.3 Collection Hub</span>
+          <h1 id="collection-heading">收藏管理</h1>
+          <p>发布前的唯一作品中转站：统一管理 X 采集与原创 Blog，精修标题文案、调整图片顺序与增删图片，确认无误后推送至「发布管理」。</p>
+        </div>
+        <span class="status" id="collection-summary" data-state="ready">读取中…</span>
+      </header>
+      <div class="tab-strip" id="collection-tabs" role="tablist">
+        <button type="button" class="tab-btn" data-col-tab="items" aria-selected="true">作品收藏（可编辑发布）</button>
+        <button type="button" class="tab-btn" data-col-tab="bookmarks" aria-selected="false">链接备忘（待抓取）</button>
+        <button type="button" class="tab-btn" data-col-tab="trash" aria-selected="false">X 素材回收站</button>
+      </div>
+
+      <div id="collection-items-pane">
+        <div class="panel work-form" id="collection-tools">
+          <div class="fields-grid">
+            <div><label for="col-search">关键词 / 标签筛选</label><input id="col-search" maxlength="60" placeholder="按标题、作者、正文或标签查找"></div>
+            <div>
+              <label for="col-source-filter">内容来源</label>
+              <select id="col-source-filter">
+                <option value="all">全部来源（X + 原创 Blog）</option>
+                <option value="x_archive">X 内容采集</option>
+                <option value="blog">原创 Blog（PhyAI）</option>
+              </select>
+            </div>
+            <div>
+              <label for="col-stage-filter">流转状态</label>
+              <select id="col-stage-filter">
+                <option value="collected" selected>待精修（收藏中）</option>
+                <option value="staging">已推送至发布管理</option>
+                <option value="dispatched">已入队记录</option>
+                <option value="published">已发布</option>
+                <option value="all">全部状态</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <label class="col-check-label"><input type="checkbox" id="col-select-visible">全选当前筛选</label>
+            <span class="meta" id="col-selection-count" role="status"></span>
+            <button class="button primary" id="col-batch-stage" type="button" disabled>推送选中待精修作品</button>
+            <button class="button danger" id="col-delete-selected" type="button" disabled>删除选中</button>
+            <button class="button secondary" id="col-translate-all" type="button">批量自动翻译 X 外文</button>
+            <button class="button secondary" id="col-open-publish" type="button">前往发布管理</button>
+            <button class="button danger" id="col-clear-archives" type="button">清空全部 X 采集素材</button>
+          </div>
+          <p class="feedback" id="collection-feedback" role="status"></p>
+        </div>
+        <div class="archive-grid collection-grid" id="collection-results"></div>
+      </div>
+
+      <div id="collection-bookmarks-pane" hidden>
+        <div class="panel work-form">
+          <div class="actions">
+            <button id="bookmark-new" class="button primary" type="button">添加原帖链接</button>
+            <button id="library-clear" class="button danger" type="button">一键清空链接备忘</button>
+          </div>
+          <form id="library-form">
+            <div class="fields-grid">
+              <div><label for="library-keyword">备忘关键词</label><input id="library-keyword" name="keyword" maxlength="160"></div>
+              <div><label for="library-tag">备忘标签</label><input id="library-tag" name="tag" maxlength="40"></div>
+              <div><label for="library-state">阅读状态</label><select id="library-state" name="state"><option value="">全部</option><option value="unread">未读</option><option value="reviewed">已看</option><option value="archived">归档</option></select></div>
+            </div>
+            <div class="actions"><button class="button secondary" type="submit">筛选链接</button></div>
+            <p id="library-feedback" class="feedback" role="status"></p>
+          </form>
+        </div>
+        <div class="results" id="library-results"></div>
+        <div class="actions" id="library-pages"></div>
+      </div>
+
+      <div id="collection-trash-pane" hidden>
+        <div class="panel work-form">
+          <div class="actions">
+            <button class="button danger" id="col-empty-trash" type="button">一键清空回收站</button>
+          </div>
+          <p class="feedback" id="col-trash-feedback" role="status"></p>
+        </div>
+        <div class="archive-grid" id="col-trash-results"></div>
+      </div>
+    </section>

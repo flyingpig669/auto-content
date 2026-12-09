@@ -1,0 +1,51 @@
+    <section class="screen" data-screen="music" hidden>
+      <header class="heading">
+        <div>
+          <span class="eyebrow">Music Library</span>
+          <h1>配乐管理</h1>
+          <p>先从抖音加载你的历史作品配乐，按需启用/停用或手动维护专属曲库；全自动与原创 Blog 发布将严格只从已启用曲库选曲，绝不乱配热门榜。</p>
+        </div>
+      </header>
+      <div class="overview overview-4" aria-label="配乐库概览">
+        <article><span>已启用曲目</span><strong id="music-count-enabled">0</strong></article>
+        <article><span>曲库总数</span><strong id="music-count-total">0</strong></article>
+        <article><span>已过滤原声</span><strong id="music-count-original">0</strong></article>
+        <article><span>最近同步</span><strong id="music-last-sync">尚未加载</strong></article>
+      </div>
+      <div class="panel work-form stack" id="music-sync-panel">
+        <div class="fields-grid">
+          <div><label for="music-account">同步来源账号</label><select id="music-account" data-douyin-accounts></select></div>
+          <div>
+            <label for="music-source-filter">曲目来源筛选</label>
+            <select id="music-source-filter">
+              <option value="all">全部配乐</option>
+              <option value="history">历史作品配乐</option>
+              <option value="favorite">抖音收藏配乐</option>
+              <option value="manual">手动添加</option>
+            </select>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="button" class="button primary" id="music-sync-btn">加载历史作品配乐</button>
+          <button type="button" class="button secondary" id="music-sync-fav-btn">加载抖音收藏配乐</button>
+          <button type="button" class="button secondary" id="music-apply-btn">应用已启用歌单到全自动与发布</button>
+          <button type="button" class="button danger" id="music-clear-btn">清空配乐库</button>
+        </div>
+        <p class="feedback" id="music-feedback" role="status"></p>
+        <div class="strategy-banner">
+          <span>对外暴露：REST <code>GET /api/music/enabled</code> · MCP 工具 <code>music_library_list / sync / add</code> · 「发布管理」与「自动化发布」实时直连已启用曲库。</span>
+        </div>
+      </div>
+      <form class="panel work-form stack" id="music-add-form">
+        <label for="music-add-input">手动批量添加曲名（每行一首）</label>
+        <textarea id="music-add-input" rows="2" maxlength="2000" placeholder="例如：&#10;bliss soul&#10;忘川彼岸DJ"></textarea>
+        <div class="actions">
+          <button type="submit" class="button secondary">添加到配乐库</button>
+        </div>
+      </form>
+      <div class="results" id="music-list"></div>
+      <details class="search-advanced" id="music-originals-wrap" hidden>
+        <summary>查看已自动过滤的不可检索原声</summary>
+        <p class="meta" id="music-originals-list"></p>
+      </details>
+    </section>

@@ -1,9 +1,10 @@
+import { assertDouyinCaptionLength } from './douyin-caption.js';
 import type { BrowserAdapter } from './browser.js';
 import { CommentSendUncertain } from './comment-replies.js';
 import type { CommentWork, CommentWorksMode, DouyinComment } from './comment-replies.js';
 import { importContent, verifyContent } from './assets.js';
-import { beijing, LATE_MS, UserAction, VerificationRequired } from './model.js';
-import type { Content, Input, Job, Publish, ScheduleChange, Work } from './model.js';
+import { beijing, LATE_MS, manualPublicationResult, UserAction, VerificationRequired } from './model.js';
+import type { Content, Input, Job, ManualPublicationReview, Publish, ScheduleChange, Work } from './model.js';
 import type { PublishCheckpoint } from './queue.js';
 import type { PublishDiagnosis } from './publish-diagnosis.js';
 import { hideableJobStates, Store } from './store.js';
@@ -206,6 +207,7 @@ ${advice}`;
     const account = this.store.draft(draftId).account;
     return this.serial(account, async () => {
       const draft = this.store.draft(draftId);
+      assertDouyinCaptionLength(draft.content);
       const identity = this.identity(account);
       const at = scheduledAt ? Date.parse(scheduledAt) : null;
       this.future(at);
@@ -254,6 +256,7 @@ ${advice}`;
     await checkpoint?.();
     let targetDraftId = input.draftId;
     if (input.content) {
+      assertDouyinCaptionLength(input.content);
       const saved = await this.douyin_save_draft({
         account: input.account,
         draftId: input.draftId,
@@ -310,6 +313,7 @@ ${advice}`;
       this.assertIdentity(job);
       if (operation.type === 'publish') {
         this.assertDraftVersion(job);
+        assertDouyinCaptionLength(operation.draft.content);
         await verifyContent(this.root, operation.draft.content);
         const nativeAt = operation.mode === 'native' ? operation.scheduledAt : null;
         this.future(nativeAt);
@@ -434,21 +438,43 @@ ${advice}` });
     return this.store.update(job, state, {evidence: {...job.evidence, workId: match.id!, work: match}});
   }
 
+  douyin_record_manual_result(submissionId: string, result: Omit<ManualPublicationReview, 'reviewedAt'>) {
+    const reviewed = manualPublicationResult.parse(result);
+    if (reviewed.result === 'not_published' && reviewed.workUrl) throw new UserAction('确认未发布时请清空作品链接。');
+    const current = this.store.job(submissionId, true);
+    return this.serial(current.account, async () => {
+      const job = this.store.job(submissionId, true);
+      this.assertIdentity(job);
+      if (!canManuallyReview(job)) throw new UserAction('任务已更新，只有发布结果待核实的任务可回填。');
+      const manualReview = { ...reviewed, reviewedAt: this.now() };
+      const next = this.store.update(job, reviewed.result === 'published' ? 'published' : 'failed', {
+        evidence: { ...job.evidence, manualReview },
+      });
+      if (!next.evidence.manualReview) throw new UserAction('任务刚刚更新，请刷新后核对。');
+      return publicJob(next);
+    });
+  }
+
   douyin_job({submissionId, refresh}: Input<'douyin_job'>) {
     const current = this.store.job(submissionId, true);
     return this.serial(current.account, async () => {
       const job = this.store.job(submissionId, true);
-      if (!refresh || !['submitted', 'unknown', 'scheduled', 'reviewing', 'published'].includes(job.state)) return publicJob(job);
+      if (!refresh || job.evidence.manualReview || !['submitted', 'unknown', 'scheduled', 'reviewing', 'published'].includes(job.state)) return publicJob(job);
       this.assertIdentity(job);
       try { return publicJob(await this.reconcile(job)); }
       catch (error) { return {...publicJob(job), refreshError: issue(error)}; }
     });
   }
 
-  douyin_works({account, page}: Input<'douyin_works'>) {
+  douyin_works({account, page, source}: Input<'douyin_works'>) {
+    if (source === 'local') {
+      return Promise.resolve({
+        account, handle: this.identity(account), page, works: null, jobs: this.store.jobs(account).map(publicJob),
+      });
+    }
     return this.serial(account, async () => {
       const identity = this.identity(account);
-      const jobs = this.store.jobs(account).map(publicJob);
+      const jobs = source === 'platform' ? [] : this.store.jobs(account).map(publicJob);
       try {
         const works = await this.browser.works(account, identity, page);
         return {account, handle: identity, page, works, jobs};
@@ -530,7 +556,15 @@ function issue(error: unknown) {
   if (error instanceof Error && error.name === 'TimeoutError') return '浏览器操作超时。请查看专用 Chrome 窗口。';
   return '操作遇到技术错误，请检查本机服务与浏览器。';
 }
+function canManuallyReview(job: Job) {
+  return Boolean(job.submissionId && job.operation.type === 'publish' &&
+    ['submitted', 'unknown'].includes(job.state) && !job.evidence.manualReview);
+}
+
 function publicJob(job: Job) {
+  const scheduledAt = job.operation.type === 'publish'
+    ? (job.state === 'scheduled' ? job.evidence.work?.scheduledAt ?? job.operation.scheduledAt : job.operation.scheduledAt)
+    : null;
   return {
     submissionId: job.submissionId, previewId: job.id, account: job.account, handle: job.operation.identity,
     state: job.state, title: job.operation.type === 'publish' ? job.operation.draft.content.title : job.operation.previous.title,
@@ -538,7 +572,9 @@ function publicJob(job: Job) {
     mode: job.operation.type === 'publish' ? job.operation.mode : job.operation.request.target.type,
     draftId: job.operation.type === 'publish' ? job.operation.draft.id : null,
     musicLabel: job.operation.type === 'publish' ? (job.operation.musicLabel ?? null) : null,
-    scheduledAtBeijing: job.operation.type === 'publish' && job.operation.scheduledAt !== null ? beijing(job.operation.scheduledAt) : null,
+    scheduledAt,
+    scheduledAtBeijing: scheduledAt === null ? null : beijing(scheduledAt),
+    manualReview: job.evidence.manualReview, canManuallyReview: canManuallyReview(job),
     work: job.evidence.work ?? null, receipt: job.evidence.receipt ?? null, message: job.error,
   };
 }

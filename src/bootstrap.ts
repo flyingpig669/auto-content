@@ -275,7 +275,7 @@ export async function startServiceApp(options: ServiceAppOptions = {}) {
     rpcServer.close();
     dashboard?.queue.stop();
     dashboard?.server.close();
-    await Promise.all([browser.close(), xBrowser.close()]);
+    await Promise.all([browser.close(), xBrowser.close(), dashboard?.wechatBrowser.close()]);
     await scheduler.stop();
     await agent.drain();
     store.close();

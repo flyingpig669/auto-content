@@ -3,11 +3,11 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 import type { BrowserContext, Locator, Page } from 'playwright';
-import { beijing, HOME, MANAGE, UserAction, VerificationRequired } from './model.js';
+import { beijing, HOME, limitDouyinTopics, MANAGE, UserAction, VerificationRequired } from './model.js';
 import type { Content, Kind, ScheduleChange, Work } from './model.js';
 import { MusicSelector } from './browser/music.js';
 import type { HistoryMusicList } from './browser/music.js';
-import { douyinCaption } from './douyin-caption.js';
+import { assertDouyinCaptionLength, douyinCaption } from './douyin-caption.js';
 import type { CommentWork, CommentWorks, DouyinComment } from './comment-replies.js';
 import { commentPath, openUnrepliedComments, readCommentCandidates, readCommentWorks, sendCommentOnPage } from './browser/comments.js';
 
@@ -454,6 +454,7 @@ export class DouyinBrowser implements BrowserAdapter {
   }
 
   async prepare(account: string, identity: string, content: Content, scheduledAt: number | null): Promise<Prepared> {
+    assertDouyinCaptionLength(content);
     await this.verify(account, identity);
     const { page } = await this.session(account);
     await this.openEditor(page, content.kind);
@@ -483,6 +484,7 @@ export class DouyinBrowser implements BrowserAdapter {
         .catch(() => waitFor(titleFields, '作品文案', limits.selector));
       const titleField = await unique(titleFields);
       const separate = titleField && await titleField.evaluate((el, other) => el !== other, await desc.elementHandle());
+      if (!separate) assertDouyinCaptionLength(content, true);
       if (titleField && separate) await fill(titleField, content.title);
       const description = douyinCaption(content.description ?? '');
       formSummary = separate ? content.title : [content.title, description].filter(Boolean).join('\n');
@@ -525,7 +527,7 @@ export class DouyinBrowser implements BrowserAdapter {
     if (apply) await apply.click();
   }
   private async addTopics(page: Page, topics: string[], caption?: Locator) {
-    for (const topic of topics) {
+    for (const topic of limitDouyinTopics(topics)) {
       if (caption) {
         await caption.press('ControlOrMeta+End');
         await page.keyboard.insertText(` #${topic}`);

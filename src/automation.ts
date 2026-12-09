@@ -1,8 +1,9 @@
+import { publicationAccepted, publicationWorkUrl, recordPublication } from './publishing.js';
 import type { PublishCheckpoint } from './queue.js';
 import { randomUUID } from 'node:crypto';
 import type { Agent } from './agent.js';
 import type { AutomationItemLog, AutomationRule, AutomationRun, BilingualConfig, Content, MusicConfig, SavedSearchProfile } from './model.js';
-import { automationRuleSchema, beijing, savedSearchProfileSchema, UserAction } from './model.js';
+import { automationRuleSchema, beijing, limitDouyinTopics, savedSearchProfileSchema, UserAction } from './model.js';
 import { PublishPipeline } from './pipeline/pipeline.js';
 import type { PublishContext, PublishMiddleware } from './pipeline/pipeline.js';
 import type { Store } from './store.js';
@@ -54,7 +55,12 @@ export function composeGalleryContent(
   const rawTitle = `${rule.template.titlePrefix}${firstLine}${rule.template.titleSuffix}`.trim();
   const title = truncateUtf16(rawTitle || fallbackTitle, 20) || truncateUtf16(fallbackTitle, 20);
 
-  const tagList = item.tags.map(t => `#${sanitizeTopic(t)}`).filter(t => t.length > 1).join(' ');
+  const rawTopics = [
+    ...(rule.template.autoTopics ? [...(item.tags ?? []), ...(item.matchedKeywords ?? [])] : []),
+    ...(rule.template.extraTopics ?? []),
+  ];
+  const topics = limitDouyinTopics(rawTopics.map(sanitizeTopic).filter(Boolean));
+  const tagList = topics.map(topic => `#${topic}`).join(' ');
   const bodyText = preferredText || '详见配图中文翻译。';
   const body = (rule.template.bodyTemplate || '{{text}}')
     .replaceAll('{{text}}', bodyText)
@@ -62,12 +68,6 @@ export function composeGalleryContent(
     .replaceAll('{{url}}', item.url)
     .replaceAll('{{tags}}', tagList)
     .trim();
-
-  const rawTopics = [
-    ...(rule.template.autoTopics ? [...(item.tags ?? []), ...(item.matchedKeywords ?? [])] : []),
-    ...(rule.template.extraTopics ?? []),
-  ];
-  const topics = [...new Set(rawTopics.map(sanitizeTopic).filter(Boolean))].slice(0, 10);
 
   return {
     kind: 'gallery',
@@ -226,10 +226,9 @@ export class AutomationEngine {
         mode: options.mode ?? 'auto',
       }, options.checkpoint);
     }, bilingual);
-    if (['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state)) {
-      this.store.markArchivePublished(archiveId, account, job.previewId, job.musicLabel ?? undefined);
-    }
-    return job;
+    return recordPublication(job, () => this.store.markArchivePublished(
+      archiveId, account, job.previewId, job.musicLabel ?? undefined,
+    ));
   }
 
   run(trigger: 'manual' | 'schedule' = 'manual', options: { skipSearch?: boolean; checkpoint?: PublishCheckpoint } = {}): Promise<AutomationRun> {
@@ -356,11 +355,12 @@ export class AutomationEngine {
                   mode: c.rule.dispatchMode === 'staggered' && c.rule.staggerMinutes < 120 ? 'local' : 'auto',
                 }, options.checkpoint);
                 c.job = job;
-                const ok = ['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state);
-                const workUrl = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : undefined);
+                const recorded = recordPublication(job, () => this.store.markArchivePublished(
+                  c.archive.id, c.rule.account, job.previewId, job.musicLabel ?? undefined,
+                ));
+                const workUrl = publicationWorkUrl(job) ?? undefined;
                 c.workUrl = workUrl;
-                if (ok) {
-                  this.store.markArchivePublished(c.archive.id, c.rule.account, job.previewId, job.musicLabel ?? undefined);
+                if (publicationAccepted(job.state) && !recorded.recordError) {
                   c.log = {
                     archiveId: c.archive.id,
                     title: job.title,
@@ -384,7 +384,7 @@ export class AutomationEngine {
                     workUrl,
                     musicLabel: job.musicLabel ?? undefined,
                     imageCount: c.images.length,
-                    message: job.message || `任务状态：${job.state}`,
+                    message: recorded.recordError || job.message || `任务状态：${job.state}`,
                   };
                 }
                 await next();

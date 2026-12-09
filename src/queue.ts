@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { UserAction } from './model.js';
+import { manualPublicationResult, UserAction } from './model.js';
+import type { State } from './model.js';
 
 export type QueueTaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type QueueTaskKind = 'archive_publish' | 'direct_publish' | 'automation_run' | 'douyin_comment_reply';
+export type QueueTaskKind = 'archive_publish' | 'direct_publish' | 'automation_run' | 'wechat_draft' | 'wechat_publish'
+  | 'wechat_browser_draft' | 'wechat_browser_publish' | 'douyin_comment_reply';
 
 export const queueConfigSchema = z.strictObject({
   maxAutoRetries: z.number().int().min(0).max(5).default(2),
@@ -13,6 +15,44 @@ export const queueConfigSchema = z.strictObject({
   retryDelayMs: z.number().int().min(20).max(60_000).default(4000),
 });
 export type QueueConfig = z.infer<typeof queueConfigSchema>;
+
+const publicationOutcomeSchema = z.object({
+  state: z.enum([
+    'preview', 'confirmed', 'queued', 'running', 'submitted', 'scheduled', 'reviewing', 'published',
+    'failed', 'blocked', 'missed', 'unknown', 'cancelled', 'updated',
+  ] satisfies State[]),
+  mode: z.string(),
+  scheduledAtBeijing: z.string().nullable(),
+  message: z.string().nullable(),
+  receipt: z.string().nullable().optional(),
+  manualReview: manualPublicationResult.extend({ reviewedAt: z.number() }).optional(),
+  canManuallyReview: z.boolean().optional(),
+});
+type PublicationOutcome = z.infer<typeof publicationOutcomeSchema>;
+
+function failureAction(error?: string) {
+  const reason = error?.split('\n', 1)[0] ?? '';
+  const length = reason.match(/写入 (\d+) 字，页面保留 (\d+) 字/u);
+  if (/抖音文案上限为 \d+ 字/u.test(reason)) return 'caption';
+  if (length && Number(length[1]) > Number(length[2]) && Number(length[2]) >= 995) return 'caption';
+  if (/指定曲库为空|未在抖音搜索或收藏曲库匹配到可用版本/u.test(reason)) return 'music';
+  if (/请指定未来的发布时间|选择未来的北京时间/u.test(reason)) return 'schedule';
+  return undefined;
+}
+
+const savedCollectionTask = z.object({
+  id: z.uuid(), collectionId: z.string().min(1), title: z.string(), account: z.string(),
+  createdAt: z.number(), finishedAt: z.number().nullable(), startedAt: z.number().nullable(),
+  attempts: z.number(), maxAttempts: z.number(), error: z.string().optional(), returnedToStaging: z.boolean().optional(),
+  retryTaskId: z.uuid().optional(),
+  imageSummary: z.string().optional(),
+  archiveId: z.string().optional(),
+  status: z.enum(['failed', 'completed']).default('failed'),
+  submissionId: z.string().optional(),
+  publication: publicationOutcomeSchema.optional(),
+  requiresReview: z.boolean().optional(),
+  workUrl: z.string().optional(),
+});
 
 export type QueueTaskResult = {
   title?: string;
@@ -23,6 +63,7 @@ export type QueueTaskResult = {
   message?: string;
   failed?: boolean;
   requiresReview?: boolean;
+  publication?: PublicationOutcome;
 };
 
 export type QueueTask = {
@@ -31,6 +72,7 @@ export type QueueTask = {
   title: string;
   account: string;
   archiveId?: string;
+  collectionId?: string;
   status: QueueTaskStatus;
   stage: string;
   progress: number;
@@ -50,6 +92,11 @@ export type QueueTask = {
   verificationMessage?: string;
   verificationAccount?: string;
   requiresReview?: boolean;
+  publication?: PublicationOutcome;
+  failureAction?: ReturnType<typeof failureAction>;
+  restored?: boolean;
+  returnedToStaging?: boolean;
+  retryTaskId?: string;
 };
 
 export type PublishCheckpoint = (verificationMessage?: string, account?: string) => Promise<void>;
@@ -64,10 +111,20 @@ type QueueEntry = {
   executor: (ctx: QueueContext) => Promise<QueueTaskResult>;
 };
 
+function needsReview(task: QueueTask) {
+  return Boolean(task.requiresReview || task.publication?.state === 'unknown' ||
+    (task.publication?.state === 'submitted' && (task.publication.message || task.publication.receipt === '发布成功')));
+}
+
+function holdsSource(task: QueueTask) {
+  return task.status === 'queued' || task.status === 'running' || needsReview(task);
+}
+
 export class PublishQueue {
   private readonly entries: QueueEntry[] = [];
   private readonly maxHistory = 60;
   private readonly configFile: string | null;
+  private readonly failuresFile: string | null;
   private config: QueueConfig;
   private draining = false;
   private stopped = false;
@@ -75,8 +132,45 @@ export class PublishQueue {
 
   constructor(options?: { root?: string; maxAutoRetries?: number; retryDelayMs?: number }) {
     this.configFile = options?.root ? join(options.root, 'queue-config.json') : null;
+    this.failuresFile = options?.root ? join(options.root, 'queue-collection-failures.json') : null;
     if (options?.root) mkdirSync(options.root, { recursive: true, mode: 0o700 });
     this.config = this.loadConfig(options);
+    if (this.failuresFile && existsSync(this.failuresFile)) {
+      try {
+        const parsed = z.array(savedCollectionTask).max(this.maxHistory).parse(JSON.parse(readFileSync(this.failuresFile, 'utf8')));
+        for (const row of parsed) {
+          this.entries.push({
+            task: {
+              ...row, kind: 'direct_publish', stage: row.publication?.manualReview ? '已回填人工结果' : row.requiresReview ? '待人工核对' : '执行失败',
+              progress: 100,
+              restored: true, failureAction: row.requiresReview ? undefined : failureAction(row.error),
+            },
+            executor: async () => { throw new UserAction('请退回待发后重新配置。'); },
+          });
+        }
+      } catch {
+        console.error('[queue] 无法读取已保存的失败记录。');
+      }
+    }
+  }
+
+  private saveCollectionHistory() {
+    if (!this.failuresFile) return;
+    const failures = this.entries.flatMap(({ task }) => {
+      if (!task.collectionId || (task.status !== 'failed' &&
+          !(task.status === 'completed' && (needsReview(task) || task.publication?.manualReview)))) return [];
+      const parsed = savedCollectionTask.safeParse({ ...task, requiresReview: needsReview(task) });
+      return parsed.success ? [parsed.data] : [];
+    }).slice(0, this.maxHistory);
+    const tmp = `${this.failuresFile}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(failures), { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, this.failuresFile);
+    } catch {
+      console.error('[queue] 无法保存失败记录。');
+    } finally {
+      rmSync(tmp, { force: true });
+    }
   }
 
   private loadConfig(overrides?: { maxAutoRetries?: number; retryDelayMs?: number }): QueueConfig {
@@ -146,13 +240,14 @@ export class PublishQueue {
       task.verificationMessage = verificationMessage;
       task.verificationAccount = account;
     }
-    while (!this.stopped && (this.config.paused || task.paused)) {
+    while (!this.stopped && task.status !== 'cancelled' && (this.config.paused || task.paused)) {
       task.waitingForResume = true;
       await new Promise<void>(resolve => this.pauseWaiters.add(resolve));
     }
     task.waitingForResume = false;
     task.verificationMessage = undefined;
     task.verificationAccount = undefined;
+    if (task.status === 'cancelled') throw new UserAction('已删除暂停的队列任务。');
     if (this.stopped) throw new UserAction('本机服务正在退出。');
   }
 
@@ -162,6 +257,7 @@ export class PublishQueue {
       title: string;
       account: string;
       archiveId?: string;
+      collectionId?: string;
       imageSummary?: string;
       maxAutoRetries?: number;
     },
@@ -176,6 +272,7 @@ export class PublishQueue {
       title: meta.title || '发布任务',
       account: meta.account || '',
       ...(meta.archiveId ? { archiveId: meta.archiveId } : {}),
+      ...(meta.collectionId ? { collectionId: meta.collectionId } : {}),
       ...(meta.imageSummary ? { imageSummary: meta.imageSummary } : {}),
       status: 'queued',
       stage: '已入队，等待执行',
@@ -190,6 +287,15 @@ export class PublishQueue {
     this.trim();
     void this.drain();
     return { ...task };
+  }
+
+  hasActiveCollectionTask(id: string) {
+    return this.entries.some(({ task }) => task.collectionId === id && holdsSource(task));
+  }
+
+  hasActiveArchiveTask(id?: string) {
+    return this.entries.some(({ task }) => holdsSource(task) &&
+      (task.kind === 'automation_run' || Boolean(task.archiveId && (!id || task.archiveId === id))));
   }
 
   /** 将同步执行中的任务也登记到队列视图中，让前端实时可见 */
@@ -235,6 +341,7 @@ export class PublishQueue {
       if (summary?.musicLabel) task.musicLabel = summary.musicLabel;
       if (summary?.workUrl) task.workUrl = summary.workUrl;
       if (summary?.submissionId) task.submissionId = summary.submissionId;
+      if (summary?.publication) task.publication = summary.publication;
       task.requiresReview = summary?.requiresReview;
       if (summary?.failed) {
         task.status = 'failed';
@@ -259,11 +366,12 @@ export class PublishQueue {
   private trim() {
     if (this.entries.length <= this.maxHistory) return;
     for (let i = this.entries.length - 1; i >= 0 && this.entries.length > this.maxHistory; i--) {
-      const st = this.entries[i]!.task.status;
-      if (st === 'completed' || st === 'failed' || st === 'cancelled') {
+      const task = this.entries[i]!.task;
+      if (['completed', 'failed', 'cancelled'].includes(task.status) && !needsReview(task)) {
         this.entries.splice(i, 1);
       }
     }
+    this.saveCollectionHistory();
   }
 
   private async drain() {
@@ -312,6 +420,7 @@ export class PublishQueue {
             if (result.musicLabel) task.musicLabel = result.musicLabel;
             if (result.workUrl) task.workUrl = result.workUrl;
             if (result.submissionId) task.submissionId = result.submissionId;
+            if (result.publication) task.publication = result.publication;
             task.requiresReview = result.requiresReview;
             if (result.failed) {
               errMsg = result.message || '任务执行失败。';
@@ -321,6 +430,7 @@ export class PublishQueue {
               task.status = 'completed';
               task.stage = task.attempts > 1 ? `已完成（第 ${task.attempts} 次重试成功）` : '已完成';
               task.message = result.message || '任务已完成';
+              if (task.collectionId && needsReview(task)) this.saveCollectionHistory();
               break;
             }
           } catch (error) {
@@ -329,7 +439,10 @@ export class PublishQueue {
               : (error instanceof Error ? error.message.slice(0, 240) : '任务执行失败。');
           }
 
-          if (!this.stopped && !task.requiresReview && task.attempts < task.maxAttempts) {
+          if (!this.entries.includes(next)) break;
+
+          task.failureAction = needsReview(task) ? undefined : failureAction(errMsg ?? undefined);
+          if (!this.stopped && !needsReview(task) && !task.failureAction && task.attempts < task.maxAttempts) {
             const delayMs = this.config.retryDelayMs;
             const sec = Math.max(1, Math.round(delayMs / 1000));
             task.error = errMsg ?? '任务执行失败。';
@@ -341,17 +454,31 @@ export class PublishQueue {
 
           task.finishedAt = Date.now();
           task.status = 'failed';
-          task.stage = task.requiresReview ? '待人工核对' : task.attempts > 1
+          task.stage = needsReview(task) ? '待人工核对' : task.attempts > 1
             ? `执行失败（已自动尝试 ${task.attempts}/${task.maxAttempts} 次）`
             : '执行失败';
           task.progress = 100;
           task.error = errMsg ?? '任务执行失败。';
+          if (task.collectionId) this.saveCollectionHistory();
           break;
         }
       }
     } finally {
       this.draining = false;
     }
+  }
+
+  deletePaused(id: string) {
+    const index = this.entries.findIndex(entry => entry.task.id === id);
+    const task = this.entries[index]?.task;
+    if (!task) throw new UserAction('找不到该队列任务。');
+    const held = this.config.paused || task.paused;
+    if (!held || (task.status !== 'queued' && !(task.status === 'running' && task.waitingForResume))) {
+      throw new UserAction('仅可删除已暂停的任务。');
+    }
+    task.status = 'cancelled';
+    this.entries.splice(index, 1);
+    this.wake();
   }
 
   cancel(id: string): QueueTask {
@@ -373,36 +500,93 @@ export class PublishQueue {
     if (entry.task.maxAttempts === 1 && entry.task.kind === 'automation_run') {
       throw new UserAction('请核对流水线明细后，再手动发起一轮。');
     }
-    if (entry.task.requiresReview) throw new UserAction('请先回查原发布记录，避免重复提交。');
+    if (needsReview(entry.task)) throw new UserAction('请先回查原发布记录，避免重复提交。');
+    if (entry.task.retryTaskId) throw new UserAction('此记录已有重试任务，请查看新任务。');
+    if (entry.task.failureAction || entry.task.restored || entry.task.returnedToStaging) {
+      throw new UserAction('请先修正配置，再重新入队。');
+    }
     if (entry.task.status !== 'failed' && entry.task.status !== 'cancelled') {
       throw new UserAction('仅支持重试已失败或已取消的任务。');
     }
-    return this.enqueue(
+    if (entry.task.collectionId && this.hasActiveCollectionTask(entry.task.collectionId)) {
+      throw new UserAction('此作品已有队列任务，请先处理原任务。');
+    }
+    const next = this.enqueue(
       {
         kind: entry.task.kind,
         title: entry.task.title,
         account: entry.task.account,
         archiveId: entry.task.archiveId,
+        collectionId: entry.task.collectionId,
         imageSummary: entry.task.imageSummary,
       },
       entry.executor,
     );
+    entry.task.retryTaskId = next.id;
+    if (entry.task.collectionId) this.saveCollectionHistory();
+    return next;
   }
 
   clearFinished(): { removed: number } {
     let removed = 0;
     for (let i = this.entries.length - 1; i >= 0; i--) {
-      const st = this.entries[i]!.task.status;
-      if (st === 'completed' || st === 'failed' || st === 'cancelled') {
+      const task = this.entries[i]!.task;
+      if (['completed', 'failed', 'cancelled'].includes(task.status) && !needsReview(task)) {
         this.entries.splice(i, 1);
         removed++;
       }
     }
+    if (removed) this.saveCollectionHistory();
     return { removed };
   }
 
+  removeFailed(id: string) {
+    const index = this.entries.findIndex(({ task }) => task.id === id);
+    const task = this.entries[index]?.task;
+    if (!task || !['failed', 'cancelled'].includes(task.status) || needsReview(task)) {
+      throw new UserAction('仅可删除已失败或取消且无需回查的记录。');
+    }
+    this.entries.splice(index, 1);
+    this.saveCollectionHistory();
+  }
+
+  returnFailedCollection(id: string, restore: (collectionId: string) => void) {
+    const task = this.entries.find(entry => entry.task.id === id)?.task;
+    if (!task?.collectionId || !['failed', 'cancelled'].includes(task.status) ||
+      needsReview(task) || task.retryTaskId || task.returnedToStaging || this.hasActiveCollectionTask(task.collectionId)) {
+      throw new UserAction('此任务无法退回待发，请先处理原任务。');
+    }
+    restore(task.collectionId);
+    task.returnedToStaging = true;
+    this.saveCollectionHistory();
+  }
+
+  recordPublicationLookup(submissionId: string, publication: PublicationOutcome, workUrl: string | null) {
+    for (const { task } of this.entries) {
+      if (task.submissionId !== submissionId || !task.publication) continue;
+      const previouslyUnconfirmed = ['submitted', 'unknown'].includes(task.publication.state);
+      task.publication = publication;
+      if (workUrl) task.workUrl = workUrl;
+      if (previouslyUnconfirmed && publication.manualReview?.result === 'not_published') {
+        task.requiresReview = false;
+        task.status = 'failed';
+        task.stage = '人工确认未发布';
+        task.error = undefined;
+      } else if (previouslyUnconfirmed && ['published', 'scheduled', 'reviewing'].includes(publication.state)) {
+        task.requiresReview = false;
+        if (publication.manualReview) task.stage = '已回填人工结果';
+        if (task.status === 'failed') {
+          task.status = 'completed';
+          task.stage = publication.manualReview ? '已回填人工结果' : '已回查平台状态';
+          task.error = undefined;
+        }
+      }
+      if (task.collectionId) this.saveCollectionHistory();
+    }
+  }
+
   snapshot() {
-    const items = this.entries.map(e => ({ ...e.task }));
+    const items = this.entries.map(({ task }) => ({ ...task, ...(needsReview(task) ? { requiresReview: true } : {}) }));
     let queued = 0;
     let running = 0;
     let completed = 0;

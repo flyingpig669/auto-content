@@ -1,7 +1,7 @@
+import { douyinHosts } from './publishing-ui.js';
 import { chromeBridge } from './chrome-x.js';
-import { button, el, externalLink, formatTime } from './workspace-ui.js';
+import { button, el, externalLink, formatTime, parseDouyinTopics, resultCard } from './workspace-ui.js';
 
-const douyinHosts = ['douyin.com', 'creator.douyin.com'];
 
 const runStatusLabels = {
   completed: '已完成',
@@ -20,7 +20,7 @@ const sortLabels = { hot: '样本热度', latest: '最新发布', top: 'X 热门
 const langLabels = { '': '全部语言', zh: '中文', en: '英文', ja: '日语' };
 const mediaLabels = { '': '', images: '仅图片', videos: '仅视频', media: '图片或视频', links: '含外链' };
 
-export function mountAutomation({ api, byId, message, action, onStatusChanged, queue: publishQueue }) {
+export function mountAutomation({ api, byId, message, action, onStatusChanged, queue: publishQueue, xCapture }) {
   const form = byId('automation-form');
   const feedback = byId('automation-feedback');
   const runsList = byId('automation-runs');
@@ -192,7 +192,7 @@ export function mountAutomation({ api, byId, message, action, onStatusChanged, q
       return;
     }
     for (const run of runs) {
-      const card = el('article', undefined, 'panel result-card');
+      const card = resultCard();
       const head = el('header');
       const title = `${run.trigger === 'schedule' ? '定时触发' : '手动触发'} · ${formatTime(new Date(run.startedAt).toISOString())}`;
       const badge = el('span', runStatusLabels[run.status] ?? run.status, 'status');
@@ -275,8 +275,7 @@ export function mountAutomation({ api, byId, message, action, onStatusChanged, q
   }
 
   function collectRule() {
-    const extraTopics = byId('auto-extra-topics').value
-      .split(/[\n,，]+/u).map(topic => topic.trim().replace(/^#/u, '')).filter(Boolean);
+    const extraTopics = parseDouyinTopics(byId('auto-extra-topics').value);
     const playlist = liveLibraryPlaylist.length ? liveLibraryPlaylist : (latestStatus?.rule?.music?.playlist ?? []);
     const music = {
       mode: musicMode.value,
@@ -412,26 +411,8 @@ export function mountAutomation({ api, byId, message, action, onStatusChanged, q
     for (const post of toCapture) {
       message(feedback, `正在通过插件双语截图归档（${++capturedCount}/${toCapture.length}）：@${post.author}`);
       try {
-        let shot = await chromeBridge('capture', { url: post.url });
-        const lang = (shot.language || '').toLowerCase();
-        if (!shot.translated?.length && shot.text?.trim() && !lang.startsWith('zh')) {
-          try {
-            message(feedback, `正在自动翻译并生成中文截图（${capturedCount}/${toCapture.length}）：@${post.author}`);
-            const zh = await api('/api/trends/translate-text', { text: shot.text, language: shot.language || '' });
-            if (zh?.text && zh.provider !== 'chinese') {
-              shot = { ...shot, translatedText: zh.text };
-              try {
-                const zhShot = await chromeBridge('capture-translated', { url: post.url, translatedText: zh.text });
-                if (zhShot?.translated?.length) shot = { ...shot, translated: zhShot.translated };
-              } catch (err) {
-                if (String(err?.message || '').includes('未知的扩展请求')) {
-                  message(feedback, '提示：请在 chrome://extensions 重新加载「内容助手」扩展以启用自动中文截图。', true);
-                }
-              }
-            }
-          } catch { /* 保持原版截图 */ }
-        }
-        const archived = await api('/api/trends/archives/import', { url: post.url, ...shot });
+        const archived = await xCapture.capture(post.url, step=>
+          message(feedback, `${step}（${capturedCount}/${toCapture.length}）：@${post.author}`), 'normal');
         await api(`/api/trends/archives/${archived.id}/matches`, {
           keywords: profile.keywords,
           snippet: post.snippet ?? '',

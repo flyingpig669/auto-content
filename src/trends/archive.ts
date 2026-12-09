@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import OpenCC from 'opencc-js/t2cn';
+import { PNG } from 'pngjs';
 import { UserAction } from '../model.js';
 import { canonicalPost } from './search.js';
 import { matchingKeywords } from './x-browser.js';
@@ -71,13 +72,30 @@ export function describeBilingualSelection(item: Pick<Archive, 'originals' | 'tr
     : `仅发中文图（${zh} 张 · 超过 ${maxTotal} 张上限）`;
 }
 
-function png(image:Buffer) {
+async function padScreenshot(image: Buffer) {
   if (image.length<45 || image.length>maxImage || image.subarray(0,8).toString('hex')!=='89504e470d0a1a0a' ||
       image.subarray(12,16).toString()!=='IHDR' || image.subarray(-8,-4).toString()!=='IEND' ||
       image.readUInt32BE(16)<1 || image.readUInt32BE(16)>6000 || image.readUInt32BE(20)<1 || image.readUInt32BE(20)>6000) {
     throw new UserAction('截图不是有效的 PNG，或超出归档尺寸。');
   }
-  return image;
+  let original: PNG;
+  try {
+    original = await new Promise<PNG>((resolve, reject) => new PNG().parse(image, (error, parsed) =>
+      error ? reject(error) : resolve(parsed)));
+  } catch {
+    throw new UserAction('截图不是有效的 PNG，或超出归档尺寸。');
+  }
+  const padding = Math.max(1, Math.round(original.width * 0.06));
+  const padded = new PNG({ width: original.width + 2 * padding, height: original.height });
+  padded.data.fill(Buffer.from([0, 0, 0, 255]));
+  PNG.bitblt(original, padded, 0, 0, original.width, original.height, padding, 0);
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    padded.on('data', (chunk: Buffer) => chunks.push(chunk));
+    padded.once('error', reject);
+    padded.once('end', () => resolve(Buffer.concat(chunks)));
+    padded.pack();
+  });
 }
 function sourceOf(url:string) {
   const post=canonicalPost(url);
@@ -216,7 +234,7 @@ export class Archives {
         if (!hasTranslated && translated.length) {
           const translatedNames = translated.map((_, i) => imageName('中文', i));
           for (const [index, name] of translatedNames.entries()) {
-            await this.write(folder, name, png(translated[index]!));
+            await this.write(folder, name, await padScreenshot(translated[index]!));
           }
           updated = { ...updated, translated: translatedNames };
         }
@@ -246,10 +264,10 @@ export class Archives {
       await mkdir(temp,{mode:0o700});
       try {
         for(const [index,name] of item.originals.entries()) {
-          await writeFile(join(temp,name),png(originals[index]!),{flag:'wx',mode:0o600});
+          await writeFile(join(temp,name),await padScreenshot(originals[index]!),{flag:'wx',mode:0o600});
         }
         for(const [index,name] of translatedNames.entries()) {
-          await writeFile(join(temp,name),png(translated[index]!),{flag:'wx',mode:0o600});
+          await writeFile(join(temp,name),await padScreenshot(translated[index]!),{flag:'wx',mode:0o600});
         }
         await this.record(temp,item);
         await rename(temp,this.directory(link.id));
@@ -272,12 +290,14 @@ export class Archives {
       if (!images.length || images.length > 30) throw new UserAction('中文翻译截图数量必须在 1 到 30 张之间。');
       const item = await this.require(id);
       const folder = await this.safeDirectory(id);
-      for (const old of item.translated ?? []) {
-        await rm(join(folder, old), { force: true }).catch(() => {});
-      }
+      const padded: Buffer[] = [];
+      for (const image of images) padded.push(await padScreenshot(image));
       const names = images.map((_, i) => imageName('中文', i));
       for (const [index, name] of names.entries()) {
-        await this.write(folder, name, png(images[index]!));
+        await this.write(folder, name, padded[index]!);
+      }
+      for (const old of (item.translated ?? []).slice(names.length)) {
+        await rm(join(folder, old), { force: true }).catch(() => {});
       }
       const clean = translatedText?.trim() ? simplify(translatedText.trim()) : '';
       const updated: Archive = {

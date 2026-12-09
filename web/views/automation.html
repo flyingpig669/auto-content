@@ -1,0 +1,149 @@
+    <section class="screen" data-screen="automation" hidden>
+      <header class="heading">
+        <div>
+          <span class="eyebrow">Auto Pipeline</span>
+          <h1>全自动发布</h1>
+          <p>自动抓取或读取素材库，按双语规则生成图文、自动选配乐并直发或错峰排期。</p>
+        </div>
+      </header>
+      <div class="overview" aria-label="全自动概览">
+        <article><span>流水线状态</span><strong id="auto-state">待命</strong></article>
+        <article><span>累计自动发布</span><strong id="auto-published-count">0</strong></article>
+        <article><span>下次定时执行</span><strong id="auto-next-run">未开启定时</strong></article>
+      </div>
+      <ol class="pipeline-steps" id="auto-pipeline-steps" aria-label="流水线阶段">
+        <li data-step="search"><span>01</span>搜索与去重</li>
+        <li data-step="capture"><span>02</span>翻译与中文截图</li>
+        <li data-step="compose"><span>03</span>组图填表与配乐</li>
+        <li data-step="publish"><span>04</span>提交与作品回查</li>
+      </ol>
+      <form class="panel work-form stack" id="automation-form">
+        <div class="form-section-title">01 · 素材来源与筛选</div>
+        <div class="fields-grid">
+          <div><label for="auto-account">目标账号</label><select id="auto-account" data-douyin-accounts></select></div>
+          <div>
+            <label for="auto-source">素材来源</label>
+            <select id="auto-source">
+              <option value="archives">截图素材库（已有素材）</option>
+              <option value="search_and_archive">自动搜索 X 并双语截图归档</option>
+            </select>
+          </div>
+          <div><label for="auto-tag-filter">按标签过滤（可选）</label><input id="auto-tag-filter" maxlength="40" placeholder="留空表示全部素材"></div>
+        </div>
+
+        <div id="auto-search-group" class="panel result-card" hidden>
+          <header>
+            <strong>当前复用的 X 搜索条件</strong>
+            <div class="actions">
+              <span class="status" id="auto-x-status">未检查</span>
+              <a class="button secondary" href="#search">前往修改搜索条件</a>
+            </div>
+          </header>
+          <p id="auto-search-keywords">尚未在「X 内容搜索」页保存关键词。</p>
+          <p class="meta" id="auto-search-meta"></p>
+        </div>
+
+        <div class="form-section-title">02 · 双语组图、文案与自动配乐</div>
+        <div class="fields-grid">
+          <div>
+            <label for="auto-bilingual-mode">双语截图组图策略</label>
+            <select id="auto-bilingual-mode">
+              <option value="auto" selected>智能：中文在前+英文在后（图多仅留中文）</option>
+              <option value="both">总是中英文都发（中文在前、英文在后）</option>
+              <option value="chinese_only">仅发中文翻译截图</option>
+              <option value="original_only">仅发原版截图</option>
+            </select>
+          </div>
+          <div><label for="auto-bilingual-max">双语合计图片上限（超过仅留中文）</label><input id="auto-bilingual-max" type="number" min="1" max="30" value="9"></div>
+          <div>
+            <label for="auto-visibility">发布权限</label>
+            <select id="auto-visibility">
+              <option value="private" selected>仅自己可见（推荐先试跑）</option>
+              <option value="public">公开</option>
+              <option value="friends">好友可见</option>
+              <option value="platform_default">页面默认</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="fields-grid">
+          <div>
+            <label for="auto-music-mode">自动配乐策略</label>
+            <select id="auto-music-mode">
+              <option value="history_random" selected>历史作品配乐随机（严格匹配，不回退热门榜）</option>
+              <option value="playlist_random">指定曲库随机（仅从下列歌单挑选）</option>
+              <option value="hot_random">热门榜随机</option>
+              <option value="favorite_random">我的收藏随机</option>
+              <option value="recommended">推荐榜首</option>
+              <option value="search">按关键词搜索</option>
+              <option value="none">不配乐</option>
+            </select>
+          </div>
+          <div id="auto-music-keyword-group" hidden>
+            <label for="auto-music-keyword">配乐搜索关键词</label>
+            <input id="auto-music-keyword" maxlength="80" placeholder="例如：科技感 / 轻音乐">
+          </div>
+          <div>
+            <label for="auto-music-missing">未匹配配乐时</label>
+            <select id="auto-music-missing">
+              <option value="skip" selected>跳过配乐继续提交</option>
+              <option value="fail">暂停并报错</option>
+            </select>
+          </div>
+        </div>
+        <div id="auto-music-playlist-group" hidden>
+          <div class="strategy-banner">
+            <span id="auto-music-lib-summary">正在读取「2. 配乐管理」已启用曲目…</span>
+            <button type="button" class="button secondary btn-xs" id="auto-open-music-lib">去配乐管理编辑曲库</button>
+          </div>
+        </div>
+
+        <div class="fields-grid">
+          <div><label for="auto-title-prefix">标题前缀（可选）</label><input id="auto-title-prefix" maxlength="40" placeholder="例如：【AI前沿】"></div>
+          <div><label for="auto-title-suffix">标题后缀（可选）</label><input id="auto-title-suffix" maxlength="40"></div>
+          <div><label for="auto-max-per-run">单次最多发布条数</label><input id="auto-max-per-run" type="number" min="1" max="20" value="3"></div>
+        </div>
+
+        <div>
+          <label for="auto-body-template">正文模板（支持 {{text}} {{author}} {{url}} {{tags}}）</label>
+          <textarea id="auto-body-template" rows="3" maxlength="2000">{{text}}</textarea>
+        </div>
+
+        <div class="form-section-title">03 · 发布方式与定时调度</div>
+        <div class="fields-grid">
+          <div>
+            <label for="auto-extra-topics">默认附加话题（每行一个，最多 5 个）</label>
+            <textarea id="auto-extra-topics" rows="2" maxlength="500" placeholder="AI&#10;科技资讯"></textarea>
+          </div>
+          <div>
+            <label for="auto-dispatch-mode">提交方式</label>
+            <select id="auto-dispatch-mode">
+              <option value="staggered" selected>错峰定时排期（防风控推荐）</option>
+              <option value="now">立即直发</option>
+            </select>
+          </div>
+          <div id="auto-stagger-group">
+            <label for="auto-stagger-minutes">错峰间隔（分钟）</label>
+            <input id="auto-stagger-minutes" type="number" min="1" max="720" value="30">
+          </div>
+        </div>
+
+        <div class="fields-grid">
+          <div>
+            <label for="auto-interval">定时轮询周期（分钟）</label>
+            <input id="auto-interval" type="number" min="10" max="1440" value="60">
+          </div>
+          <div class="search-checks">
+            <label><input type="checkbox" id="auto-topics-enable" checked>自动提取标签与关键词为 #话题</label>
+            <label><input type="checkbox" id="auto-enabled">开启后台定时全自动运行</label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button class="button secondary" type="submit">保存自动化配置</button>
+          <button class="button primary" id="automation-run" type="button">立即运行一次</button>
+        </div>
+        <p id="automation-feedback" class="feedback" role="status"></p>
+      </form>
+      <div class="results" id="automation-runs"></div>
+    </section>

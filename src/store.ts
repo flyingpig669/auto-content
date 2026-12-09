@@ -2,19 +2,24 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { CommentWorks, CommentWorksSnapshot } from './comment-replies.js';
 import type { Account, AutomationRule, AutomationRun, Content, Draft, Evidence, Job, Operation, State } from './model.js';
-import { automationRuleSchema, UserAction } from './model.js';
+import { automationRuleSchema, limitDouyinTopics, UserAction } from './model.js';
 
 type Row = Record<string, unknown>;
 export const hideableJobStates: ReadonlySet<State> = new Set([
   'submitted', 'reviewing', 'published', 'failed', 'blocked', 'missed', 'unknown', 'cancelled', 'updated',
 ]);
+function normalizeContent(content: Content): Content {
+  return { ...content, topics: limitDouyinTopics(content.topics ?? []) };
+}
 function readDraft(row: Row): Draft {
   return { id: String(row.id), account: String(row.account), version: Number(row.version),
-    content: JSON.parse(String(row.content)) as Content, updatedAt: Number(row.updated_at) };
+    content: normalizeContent(JSON.parse(String(row.content)) as Content), updatedAt: Number(row.updated_at) };
 }
 function readJob(row: Row): Job {
+  const operation = JSON.parse(String(row.operation)) as Operation;
+  if (operation.type === 'publish') operation.draft.content = normalizeContent(operation.draft.content);
   return { id: String(row.id), submissionId: row.submission_id as string | null, account: String(row.account),
-    operation: JSON.parse(String(row.operation)) as Operation, state: row.state as State,
+    operation, state: row.state as State,
     dueAt: row.due_at as number | null, revision: Number(row.revision), error: row.error as string | null,
     evidence: JSON.parse(String(row.evidence)) as Evidence, updatedAt: Number(row.updated_at) };
 }
@@ -205,7 +210,10 @@ export class Store {
     if (!row) {
       return { rule: defaultRule, lastRunAt: null as number | null, nextRunAt: null as number | null, updatedAt: null as number | null };
     }
-    const parsed = automationRuleSchema.safeParse(JSON.parse(String(row.rule)));
+    const storedRule = JSON.parse(String(row.rule));
+    const storedTopics = storedRule?.template?.extraTopics;
+    if (Array.isArray(storedTopics)) storedRule.template.extraTopics = limitDouyinTopics(storedTopics);
+    const parsed = automationRuleSchema.safeParse(storedRule);
     return {
       rule: parsed.success ? parsed.data : defaultRule,
       lastRunAt: row.last_run_at as number | null,

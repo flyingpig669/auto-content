@@ -1,3 +1,5 @@
+import { assertDouyinCaptionLength } from '../../douyin-caption.js';
+import { enqueuePublication, publishDraft } from '../../publishing.js';
 import { readFile, realpath } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -12,7 +14,7 @@ import {
 } from '../../collection.js';
 import type { ContentCollection } from '../../collection.js';
 import type { DashboardAgent } from '../../dashboard.js';
-import { accountName, UserAction } from '../../model.js';
+import { accountName, limitDouyinTopics, UserAction } from '../../model.js';
 import type { MusicLibrary } from '../../music-library.js';
 import type { PublishQueue } from '../../queue.js';
 import type { Archives } from '../../trends/archive.js';
@@ -41,6 +43,28 @@ export function registerCollectionRoutes(
   },
 ) {
   const { collection, archives, archivesRoot, blogs, musicLibrary, agent, automation, queue, allowedImageRoots } = deps;
+  const deleting = new Set<string>();
+
+  const requireAvailable = (id: string) => {
+    if (deleting.has(id)) throw new UserAction('正在删除此素材。');
+    if (queue.hasActiveCollectionTask(id)) throw new UserAction('此作品已有队列任务，请先处理原任务。');
+  };
+  const removeItem = async (id: string) => {
+    requireAvailable(id);
+    const item = collection.get(id);
+    if (!item) throw new UserAction('找不到该收藏作品。');
+    if (item.sourceType === 'x_archive' && queue.hasActiveArchiveTask(item.sourceId)) {
+      throw new UserAction('素材仍被发布任务使用，请先处理原任务。');
+    }
+    deleting.add(id);
+    try {
+      if (item.sourceType === 'x_archive') await archives.remove(item.sourceId);
+      else if (item.sourceType === 'blog') await blogs.remove(item.sourceId);
+      if (collection.get(id)) collection.remove(id);
+    } finally {
+      deleting.delete(id);
+    }
+  };
 
   const syncAll = async () => {
     const autoState = automation?.status();
@@ -72,6 +96,7 @@ export function registerCollectionRoutes(
       total: items.length,
       collected: items.filter(i => i.stage === 'collected').length,
       staging: items.filter(i => i.stage === 'staging').length,
+      dispatched: items.filter(i => i.stage === 'dispatched').length,
       published: items.filter(i => i.stage === 'published').length,
       xCount: items.filter(i => i.sourceType === 'x_archive').length,
       blogCount: items.filter(i => i.sourceType === 'blog').length,
@@ -106,15 +131,24 @@ export function registerCollectionRoutes(
     ctx.send(200, mime, buf);
   });
 
+  app.get(/^\/api\/collection\/blog-preview\/([a-zA-Z0-9_-]{4,64})$/u, async ctx => {
+    const post = await blogs.get(ctx.params.id ?? '');
+    if (!post) throw new UserAction('找不到该原创 Blog，请先渲染生成图片。');
+    ctx.json(200, collection.previewFromBlog(post, blogs.slidePaths(post)));
+  }, ['id']);
+
   app.post('/api/collection/from-blog', async ctx => {
-    const { blogId } = await ctx.body(z.strictObject({ blogId: z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/u) }));
+    const { blogId, preserveEdits } = await ctx.body(z.strictObject({
+      blogId: z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/u),
+      preserveEdits: z.boolean().default(false),
+    }));
     const post = await blogs.get(blogId);
     if (!post) throw new UserAction('找不到该原创 Blog，请先渲染生成图片。');
     const slidePaths = blogs.slidePaths(post);
     if (!slidePaths.length) throw new UserAction('该 Blog 尚无渲染卡片。');
     const accounts = await Promise.resolve(agent.douyin_accounts()).catch(() => []);
     const defaultAccount = automation?.status().rule.account || accounts[0]?.name || '';
-    const item = collection.upsertFromBlog(post, slidePaths, defaultAccount);
+    const item = collection.upsertFromBlog(post, slidePaths, defaultAccount, preserveEdits);
     ctx.json(200, item);
   });
 
@@ -140,11 +174,11 @@ export function registerCollectionRoutes(
     const accounts = await Promise.resolve(agent.douyin_accounts()).catch(() => []);
     const fallbackAccount = automation?.status().rule.account || accounts[0]?.name || '';
     const libraryEnabled = musicLibrary.getActivePlaylist();
-    const enqueued = [];
-
-    for (const id of ids) {
+    const targets = [...new Set(ids)];
+    const publications = targets.map(id => {
+      requireAvailable(id);
       const item = collection.get(id);
-      if (!item) throw new UserAction(`找不到待发作品 ${id}。`);
+      if (!item || item.stage !== 'staging') throw new UserAction('有作品已移出待发，请刷新发布管理。');
       const account = item.publishPlan.account || fallbackAccount;
       if (!account) throw new UserAction('请先在设置中绑定目标抖音账号。');
       const enabledImages = item.images.filter(img => img.enabled).map(img => img.path);
@@ -155,11 +189,12 @@ export function registerCollectionRoutes(
         kind: 'gallery' as const,
         title,
         description: (item.body || title).slice(0, 20_000),
-        topics: item.topics.slice(0, 10),
+        topics: limitDouyinTopics(item.topics),
         images: enabledImages,
         visibility: item.publishPlan.visibility,
         music,
       };
+      assertDouyinCaptionLength(content);
       const scheduledAt = item.publishPlan.dispatchMode !== 'now' ? item.publishPlan.scheduledAt : undefined;
       const mode: 'auto' | 'local' = item.publishPlan.dispatchMode === 'local' ? 'local' : 'auto';
       if (item.publishPlan.dispatchMode !== 'now' && (!scheduledAt || Date.parse(scheduledAt) <= Date.now())) {
@@ -177,46 +212,55 @@ export function registerCollectionRoutes(
             ? `仅中文图（${zhCount} 张）`
             : `共 ${enabledImages.length} 张图`;
 
-      const task = queue.enqueue(
+      return () => enqueuePublication(queue,
         {
-          kind: 'direct_publish',
-          title,
-          account,
+          kind: 'direct_publish', title, account, imageSummary, collectionId: item.id,
           ...(item.sourceType === 'x_archive' ? { archiveId: item.sourceId } : {}),
-          imageSummary,
         },
-        async qctx => {
-          qctx.setStage(`正在按「${imageSummary}」上传填表并挂载配乐…`, 45);
-          if (!agent.douyin_auto_publish) throw new UserAction('自动发布服务不可用。');
-          const job = await agent.douyin_auto_publish({ account, content, scheduledAt, mode }, qctx.checkpoint);
-          qctx.setStage('正在核对发布结果…', 90);
-          const ok = ['published', 'reviewing', 'scheduled', 'queued', 'submitted'].includes(job.state);
-          const workUrl = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : null);
-          if (ok) collection.markPublished(item.id, workUrl);
-          return {
-            title: job.title || title,
-            imageSummary,
-            musicLabel: job.musicLabel ?? null,
-            workUrl,
-            submissionId: job.submissionId ?? null,
-            message: job.scheduledAtBeijing
-              ? `已排期 · ${job.scheduledAtBeijing}`
-              : (job.message || job.receipt || (ok ? '已提交抖音发布' : `任务状态：${job.state}`)),
-            failed: !ok,
-            requiresReview: job.state === 'unknown',
-          };
+        `正在按「${imageSummary}」上传填表并挂载配乐…`,
+        checkpoint => publishDraft(agent, { account, content, scheduledAt, mode }, checkpoint),
+        (workUrl, state) => {
+          if (state !== 'submitted') collection.markPublished(item.id, workUrl);
         },
       );
-      enqueued.push(task);
-    }
+    });
 
-    ctx.json(200, { tasks: enqueued, queue: queue.snapshot() });
+    collection.removeFromStaging(targets, 'dispatched');
+    const tasks = publications.map(enqueue => enqueue());
+    ctx.json(200, { tasks, removedIds: targets, queue: queue.snapshot() });
   });
 
-  app.post(/^\/api\/collection\/([a-zA-Z0-9_-]{3,80})\/(update|stage|plan|delete)$/u, async ctx => {
+  app.post('/api/collection/return-failed', async ctx => {
+    const { taskId } = await ctx.body(z.strictObject({ taskId: z.uuid() }));
+    queue.returnFailedCollection(taskId, id => {
+      requireAvailable(id);
+      const item = collection.get(id);
+      if (!item || item.stage === 'published') throw new UserAction('素材已删除或已发布。');
+      collection.setStage(id, 'staging');
+    });
+    ctx.json(200, { queue: queue.snapshot() });
+  });
+
+  app.post('/api/collection/batch-delete', async ctx => {
+    const { ids } = await ctx.body(z.strictObject({ ids: z.array(z.string().regex(/^[a-zA-Z0-9_-]{3,80}$/u)).min(1).max(100) }));
+    const removed: string[] = [];
+    const failed: { id: string; title: string; error: string }[] = [];
+    for (const id of new Set(ids)) {
+      const title = collection.get(id)?.title ?? id;
+      try {
+        await removeItem(id);
+        removed.push(id);
+      } catch (error) {
+        failed.push({ id, title, error: error instanceof UserAction ? error.message : '素材删除失败，请重试。' });
+      }
+    }
+    ctx.json(200, { removed, failed });
+  });
+
+  app.post(/^\/api\/collection\/([a-zA-Z0-9_-]{3,80})\/(update|stage|unstage|plan|delete)$/u, async ctx => {
     const id = ctx.params.id ?? '';
     const op = ctx.params.op ?? '';
-    await syncAll();
+    if (op !== 'unstage') await syncAll();
 
     if (op === 'update') {
       const patch = await ctx.body(collectionUpdateSchema);
@@ -232,7 +276,16 @@ export function registerCollectionRoutes(
       const { stage } = await ctx.body(z.strictObject({ stage: z.enum(['collected', 'staging', 'published']) }));
       const accounts = await Promise.resolve(agent.douyin_accounts()).catch(() => []);
       const defaultAccount = automation?.status().rule.account || accounts[0]?.name || '';
+      if (stage === 'staging') requireAvailable(id);
       ctx.json(200, collection.setStage(id, stage, defaultAccount));
+      return;
+    }
+
+    if (op === 'unstage') {
+      await ctx.body(z.strictObject({}));
+      requireAvailable(id);
+      collection.removeFromStaging([id]);
+      ctx.json(200, { removed: true });
       return;
     }
 
@@ -247,14 +300,8 @@ export function registerCollectionRoutes(
 
     if (op === 'delete') {
       await ctx.body(z.strictObject({}));
-      const item = collection.get(id);
-      if (!item) throw new UserAction('找不到该收藏作品。');
-      if (item.sourceType === 'x_archive') {
-        await archives.remove(item.sourceId).catch(() => {});
-      } else if (item.sourceType === 'blog') {
-        await blogs.remove(item.sourceId).catch(() => {});
-      }
-      ctx.json(200, collection.remove(id));
+      await removeItem(id);
+      ctx.json(200, { removed: true });
     }
   }, ['id', 'op']);
 }

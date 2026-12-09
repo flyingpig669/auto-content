@@ -1,5 +1,6 @@
 import { chromeBridge } from './chrome-x.js';
-import { button, el, externalLink, formatTime, openModal } from './workspace-ui.js';
+import { sampleChromeSearch } from './x-search.js';
+import { button, el, externalLink, formatTime, openModal, resultCard } from './workspace-ui.js';
 
 const stateLabel={unread:'未读',reviewed:'已看',archived:'归档'};
 const xHosts=['x.com','twitter.com','www.x.com','www.twitter.com','mobile.twitter.com'];
@@ -92,6 +93,64 @@ export function mountDiscovery({api,byId,message,action},archives) {
     applyBrowserMode();
   });
   applyBrowserMode();
+
+  const batchForm=byId('x-batch-form');
+  const batchInput=byId('x-batch-links');
+  const batchFeedback=byId('x-batch-feedback');
+  const batchResults=byId('x-batch-results');
+  batchForm.addEventListener('submit',event=>{
+    event.preventDefault();
+    void action(batchForm,batchFeedback,async()=>{
+      const links=batchInput.value.trim();
+      const mode=browserMode.value;
+      batchResults.replaceChildren();
+      batchResults.hidden=true;
+      if(!links) throw new Error('请输入至少一条 X 原帖链接。');
+      const {posts,invalid,duplicates}=await api('/api/trends/archives/resolve-links',{links});
+      batchResults.hidden=false;
+      for(const entry of invalid) batchResults.append(el('li',`无效原帖链接 · ${entry}`));
+      let captured=0;
+      let existing=0;
+      let failed=0;
+      for(const [index,post] of posts.entries()) {
+        const row=el('li');
+        const original=externalLink(`原帖 ${post.id}`,post.url,xHosts);
+        if(original) row.append(original);
+        const status=el('span');
+        row.append(status);
+        batchResults.append(row);
+        let available=post.archived;
+        if(available) {
+          existing++;
+          status.textContent=' · 已在素材库';
+        } else {
+          try {
+            await archives.captureOne(post.url,step=>{
+              message(batchFeedback,`第 ${index+1}/${posts.length} 条 · ${step}`);
+            },mode);
+            captured++;
+            available=true;
+            status.textContent=' · 已截图入库';
+          } catch(error) {
+            failed++;
+            status.textContent=` · 采集失败：${error.message}`;
+          }
+        }
+        if(available) {
+          row.append(' ',button('查看素材',()=>action(row,batchFeedback,async()=>{
+            await archives.view(post.id);
+            return {message:''};
+          }),'quiet'));
+        }
+      }
+      const summary=[`新入库 ${captured} 条`];
+      if(existing) summary.push(`已入库 ${existing} 条`);
+      if(duplicates) summary.push(`去重 ${duplicates} 条`);
+      if(invalid.length) summary.push(`无效链接 ${invalid.length} 条`);
+      if(failed) summary.push(`采集失败 ${failed} 条`);
+      return {message:summary.join(' · '),error:failed>0 || invalid.length>0};
+    });
+  });
 
   function collectProfile() {
     const values = new FormData(search);
@@ -196,47 +255,12 @@ export function mountDiscovery({api,byId,message,action},archives) {
       let response;
       if(selectedMode==='normal'){
         try {
-          const plan=await api('/api/trends/chrome-plan',previous);
-          // An older extension only supports the default authorized tab.
-          const connections=previous.concurrency>1 && plan.queries.length>1
-            ? await chromeBridge('search-tabs').catch(()=>null) : null;
-          const workers=connections?.tabs?.length
-            ? connections.tabs.slice(0,Math.min(previous.concurrency,plan.queries.length)).map(tab=>tab.id)
-            : [undefined];
-          const results=[];
-          const errors=[];
-          const active=new Set();
-          let next=0;
-          let finished=0;
-          const showProgress=()=>message(byId('search-feedback'),
-            `已完成 ${finished}/${plan.queries.length} · ${active.size ? '正在搜索 '+[...active].join(' / ') : '正在合并结果'}`);
-          const start=plan.asOf-previous.hours*3600_000;
-          await Promise.all(workers.map(async tabId=>{
-            while(next<plan.queries.length) {
-              const index=next++;
-              const {keyword,url,retryUrl}=plan.queries[index];
-              active.add(keyword);
-              showProgress();
-              try {
-                let {rows}=await chromeBridge('search',{url,tabId});
-                if(!rows.some(row=>Date.parse(row.date)>=start && Date.parse(row.date)<=plan.asOf)) {
-                  const retried=await chromeBridge('search',{url:retryUrl,tabId});
-                  if(retried.rows.length) rows=retried.rows;
-                }
-                results[index]={keyword,rows};
-              } catch(error) {errors[index]={keyword,message:error.message};}
-              finally {
-                active.delete(keyword);
-                finished++;
-                showProgress();
-              }
-            }
-          }));
-          const batches=results.filter(Boolean);
-          const failures=errors.filter(Boolean);
-          if(!batches.length) throw new Error(failures[0]?.message ?? 'X 搜索失败。');
-          response=await api('/api/trends/chrome-results',{input:previous,asOf:plan.asOf,batches});
-          response={...response,searched:batches.length,total:plan.queries.length,failures,concurrency:workers.length};
+          const { sample, failures, total, concurrency } = await sampleChromeSearch(api, previous, {
+            onProgress: ({ finished, total, active }) => message(byId('search-feedback'),
+              `已完成 ${finished}/${total} · ${active.length ? '正在搜索 '+active.join(' / ') : '正在合并结果'}`),
+          });
+          response = await api('/api/trends/chrome-results', sample);
+          response = { ...response, searched: sample.batches.length, total, failures, concurrency };
         } finally {void readSession();}
       } else {
         message(byId('search-feedback'),`正在搜索 ${keywords.length} 个关键词…`);
@@ -278,7 +302,7 @@ export function mountDiscovery({api,byId,message,action},archives) {
       }
       const captures=[];
       for (const post of response.results) {
-        const article=el('article',undefined,'panel result-card');
+        const article=resultCard();
         const head=el('header');
         const original=externalLink('打开原帖',post.url,xHosts);
         head.append(el('strong',`@${post.author}`),el('span',formatTime(post.publishedAt),'meta'));
@@ -321,7 +345,7 @@ export function mountDiscovery({api,byId,message,action},archives) {
       byId('library-pages').replaceChildren();
       if(!response.items.length) list.append(el('p','该筛选下还没有收藏。','result-summary'));
       for(const saved of response.items) {
-        const card=el('article',undefined,'panel result-card');
+        const card=resultCard();
         const head=el('header');
         head.append(el('strong',saved.label || saved.url),el('span',stateLabel[saved.state] ?? saved.state,'status'));
         const badgeRow=el('div',undefined,'badge-row');

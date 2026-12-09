@@ -19,12 +19,15 @@ import { registerHealthRoutes } from './http/routes/health.js';
 import { registerMusicRoutes } from './http/routes/music.js';
 import { registerQueueRoutes } from './http/routes/queue.js';
 import { registerTrendsRoutes } from './http/routes/trends.js';
+import { registerWechatRoutes } from './http/routes/wechat.js';
 import { MusicLibrary } from './music-library.js';
 import { PublishQueue } from './queue.js';
 import { Archives } from './trends/archive.js';
 import type { Trends } from './trends/tools.js';
 import type { XBrowser } from './trends/x-browser.js';
 import type { WebAssets } from './web-assets.js';
+import { WechatPublisher } from './wechat.js';
+import { WechatBrowser } from './wechat-browser.js';
 
 const resources = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -33,8 +36,12 @@ const resources = new Map([
   ['/workspace.js', ['workspace.js', 'text/javascript; charset=utf-8']],
   ['/workspace-ui.js', ['workspace-ui.js', 'text/javascript; charset=utf-8']],
   ['/work-records.js', ['work-records.js', 'text/javascript; charset=utf-8']],
+  ['/douyin-caption-text.js', ['douyin-caption-text.js', 'text/javascript; charset=utf-8']],
+  ['/publishing-ui.js', ['publishing-ui.js', 'text/javascript; charset=utf-8']],
+  ['/works.js', ['works.js', 'text/javascript; charset=utf-8']],
   ['/publisher.js', ['publisher.js', 'text/javascript; charset=utf-8']],
   ['/discovery.js', ['discovery.js', 'text/javascript; charset=utf-8']],
+  ['/x-capture.js', ['x-capture.js', 'text/javascript; charset=utf-8']],
   ['/archive.js', ['archive.js', 'text/javascript; charset=utf-8']],
   ['/automation.js', ['automation.js', 'text/javascript; charset=utf-8']],
   ['/queue.js', ['queue.js', 'text/javascript; charset=utf-8']],
@@ -43,20 +50,28 @@ const resources = new Map([
   ['/collection.js', ['collection.js', 'text/javascript; charset=utf-8']],
   ['/comments.js', ['comments.js', 'text/javascript; charset=utf-8']],
   ['/chrome-x.js', ['chrome-x.js', 'text/javascript; charset=utf-8']],
+  ['/x-search.js', ['x-search.js', 'text/javascript; charset=utf-8']],
+  ['/wechat.js', ['wechat.js', 'text/javascript; charset=utf-8']],
   ['/assets/phyai-logo.jpg', ['assets/phyai-logo.jpg', 'image/jpeg']],
 ] as const);
 
-async function loadWorkspaceResource(file: string, root: URL) {
-  const source = await readFile(new URL(file, root));
-  if (file !== 'index.html') return source;
-  const comments = await readFile(new URL('views/comments.html', root), 'utf8');
-  return Buffer.from(source.toString('utf8').replace('</main>', () => `${comments}\n  </main>`));
+const workspaceViews = ['search', 'blog', 'music', 'collection', 'publish', 'automation', 'works', 'comments', 'settings'];
+
+async function loadWorkspaceResource(file: string, webRoot: URL) {
+  const url = new URL(file, file === 'douyin-caption-text.js' ? import.meta.url : webRoot);
+  if (file !== 'index.html') return readFile(url);
+  const [shell, ...views] = await Promise.all([
+    readFile(url, 'utf8'),
+    ...workspaceViews.map(view => readFile(new URL(`views/${view}.html`, webRoot), 'utf8')),
+  ]);
+  if (!shell.includes('<!-- workspace-views -->')) throw new Error('工作台模板缺少页面插入位置。');
+  return Buffer.from(shell.replace('<!-- workspace-views -->', () => views.join('\n')));
 }
 
 export type DashboardAgent = Pick<Agent,
   'douyin_accounts' | 'douyin_connect' | 'douyin_browser' | 'douyin_drafts' | 'douyin_save_draft' |
   'douyin_preview' | 'douyin_confirm' | 'douyin_submit' | 'douyin_works' | 'douyin_job' | 'douyin_schedule_change'> &
-  Partial<Pick<Agent, 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics' |
+  Partial<Pick<Agent, 'douyin_record_manual_result' | 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics' |
   'douyin_comment_works' | 'douyin_recent_comment_videos' | 'douyin_comment_candidates' | 'douyin_comment_reply' | 'douyin_hide_job_records'>>;
 
 export type DashboardWorkspace = {
@@ -97,12 +112,12 @@ export async function startDashboard(
 
   let boundPort = port;
   registerHealthRoutes(app, { agent, trends, archives, automation, queue, musicLibrary, blogs, collection, startedAt, dev, getPort: () => boundPort });
-  registerArchiveRoutes(app, { agent, archives, trends, automation, xBrowser: workspace?.xBrowser });
+  registerArchiveRoutes(app, { agent, archives, trends, automation, queue, xBrowser: workspace?.xBrowser });
   registerAutomationRoutes(app, { automation, queue });
-  registerDouyinRoutes(app, { agent, assets: workspace?.assets });
+  registerDouyinRoutes(app, { agent, assets: workspace?.assets, queue, collection });
   registerCommentRoutes(app, { agent, queue, settings: trends.settings });
   registerMusicRoutes(app, { musicLibrary, agent, automation });
-  registerBlogRoutes(app, { blogs, agent, musicLibrary, automation, queue, trends, archives });
+  registerBlogRoutes(app, { blogs, agent, musicLibrary, automation, queue, trends, xBrowser: workspace?.xBrowser });
   registerCollectionRoutes(app, {
     collection,
     archives,
@@ -116,6 +131,10 @@ export async function startDashboard(
   });
   registerQueueRoutes(app, { queue, agent, archives, automation, assets: workspace?.assets });
   registerTrendsRoutes(app, { trends, xBrowser: workspace?.xBrowser });
+  const wechatBrowser = new WechatBrowser(dataRoot);
+  registerWechatRoutes(app, {
+    publisher: new WechatPublisher(dataRoot), browser: wechatBrowser, blogs, collection, queue, imageRoots: [dataRoot, cfgRoot],
+  });
 
   const server = createServer((request, response) => {
     const address = server.address();
@@ -128,5 +147,5 @@ export async function startDashboard(
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('配置中心地址不可用。');
   boundPort = address.port;
-  return { server, app, queue, url: `http://${host}:${address.port}` };
+  return { server, app, queue, wechatBrowser, url: `http://${host}:${address.port}` };
 }

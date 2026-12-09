@@ -1,3 +1,4 @@
+import { summarizeAutomationRun } from '../../publishing.js';
 import { z } from 'zod';
 import type { AutomationEngine } from '../../automation.js';
 import { automationRuleSchema, savedSearchProfileSchema, UserAction } from '../../model.js';
@@ -59,20 +60,7 @@ export function registerAutomationRoutes(app: HttpApp, deps: { automation?: Auto
         async qctx => {
           qctx.setStage('正在执行全自动筛选、翻译、配乐与提交…', 45);
           const result = await automation.run('manual', { skipSearch: body.skipSearch, checkpoint: qctx.checkpoint });
-          const unresolved = result.items.find(item => item.status === 'failed' && item.submissionId);
-          const first = unresolved ?? result.items.find(item => item.workUrl || item.submissionId);
-          return {
-            value: result,
-            summary: {
-              title: `全自动流水线（${result.items.length} 条）`,
-              musicLabel: first?.musicLabel ?? null,
-              workUrl: first?.workUrl ?? null,
-              submissionId: first?.submissionId ?? null,
-              message: unresolved?.message ?? result.summary,
-              failed: result.status === 'failed' || Boolean(unresolved),
-              requiresReview: Boolean(unresolved),
-            },
-          };
+          return { value: result, summary: summarizeAutomationRun(result) };
         },
       )
       : await execute();

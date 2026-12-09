@@ -1,0 +1,187 @@
+    <section class="screen" data-screen="settings" hidden>
+    <header class="heading" id="overview">
+      <div>
+        <span class="eyebrow">Content Hub</span>
+        <h1>配置中心</h1>
+        <p>管理抖音、微信公众号账号与 X 搜索来源。</p>
+      </div>
+      <button type="button" class="button secondary refresh" id="refresh">刷新状态</button>
+    </header>
+    <p id="global-result" class="feedback" role="status"></p>
+    <div class="overview overview-4" aria-label="服务概览">
+      <article><span>本机服务</span><strong id="service-state">正在连接</strong></article>
+      <article><span>已绑定抖音账号</span><strong id="account-count">—</strong></article>
+      <article><span>当前搜索来源</span><strong id="source-mode">—</strong></article>
+      <article><span>当前翻译引擎</span><strong id="translation-mode-overview">—</strong></article>
+    </div>
+    <section class="section" id="douyin" aria-labelledby="douyin-title">
+      <div class="section-heading">
+        <span class="section-icon dark" aria-hidden="true">抖</span>
+        <div><h2 id="douyin-title">抖音账号</h2><p>日常操作在后台运行。每个账号可单独打开扫码窗口。</p></div>
+      </div>
+      <div class="panel split">
+        <div class="panel-block">
+          <h3>已有账号</h3>
+          <ul class="account-list" id="account-list"><li class="empty">正在读取账号…</li></ul>
+          <p class="feedback" id="browser-result" role="status"></p>
+        </div>
+        <form class="panel-block" id="douyin-form" autocomplete="off">
+          <h3>连接或绑定账号</h3>
+          <label for="account">账号别名</label>
+          <input id="account" name="account" value="main" maxlength="40" required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,39}">
+          <label for="handle">抖音号</label>
+          <input id="handle" name="handle" maxlength="100" placeholder="扫码后填写抖音号以核验">
+          <div class="actions">
+            <button type="submit" class="button secondary" value="open">打开扫码窗口</button>
+            <button type="submit" class="button primary" value="bind">核验并绑定</button>
+          </div>
+          <p class="feedback" id="douyin-result" role="status"></p>
+        </form>
+      </div>
+    </section>
+    <section class="section" id="wechat" aria-labelledby="wechat-title">
+      <div class="section-heading">
+        <span class="section-icon dark" aria-hidden="true">微</span>
+        <div><h2 id="wechat-title">微信公众号</h2><p>通过专用 Chrome 扫码登录后，可以直接在公众号后台处理图文。</p></div>
+      </div>
+      <div id="wechat-browser-config" class="panel work-form">
+        <div class="actions">
+          <button class="button primary" type="button" id="wechat-browser-open">打开公众号扫码窗口</button>
+          <button class="button secondary" type="button" id="wechat-browser-bind">绑定扫码登录的公众号</button>
+        </div>
+        <p class="feedback" id="wechat-browser-feedback" role="status"></p>
+      </div>
+      <form id="wechat-config" class="panel work-form" autocomplete="off">
+        <h3>微信官方 API 设置</h3>
+        <div class="fields-grid">
+          <label>公众号名称<input name="name" maxlength="40" required></label>
+          <label>AppID<input name="appId" maxlength="18" required></label>
+          <label>AppSecret<input name="appSecret" type="password" autocomplete="new-password" maxlength="128" placeholder="已有账号留空可保留密钥"></label>
+        </div>
+        <label class="inline-check"><input name="allowPublish" type="checkbox">此账号有微信接口发表权限</label>
+        <div class="actions">
+          <button class="button primary" type="submit">保存公众号配置</button>
+          <button class="button secondary" type="button" id="wechat-check">检查微信连接</button>
+          <a class="link" href="https://developers.weixin.qq.com/" target="_blank" rel="noopener noreferrer">微信开发者平台</a>
+        </div>
+        <p class="feedback" id="wechat-config-feedback" role="status"></p>
+      </form>
+    </section>
+    <section class="section" id="sources" aria-labelledby="sources-title">
+      <div class="section-heading">
+        <span class="section-icon green" aria-hidden="true">X</span>
+        <div><h2 id="sources-title">搜索来源</h2><p>选择 X 帖子的搜索方式。</p></div>
+      </div>
+      <p class="feedback" id="provider-error" role="status"></p>
+      <form class="panel mode-panel" id="mode-form">
+        <div>
+          <label for="search-mode">搜索模式</label>
+          <p id="mode-detail">网页工作台使用专用 Chrome 搜索 X。</p>
+        </div>
+        <div class="mode-controls">
+          <select id="search-mode">
+            <option value="free">免费模式</option>
+            <option value="api">API 模式（可能计费）</option>
+          </select>
+          <button class="button secondary" type="submit">保存模式</button>
+        </div>
+        <p class="feedback" id="mode-result" role="status"></p>
+      </form>
+      <div class="provider-grid" id="provider-grid" hidden>
+        <form class="panel provider" data-provider="x" autocomplete="off">
+          <div class="provider-heading"><h3>X API</h3><span class="status" data-state="loading">正在读取</span></div>
+          <p>检索近期帖子，并按样本互动量排序。</p>
+          <label for="x-token">Bearer Token</label>
+          <input id="x-token" name="token" type="password" placeholder="输入令牌更新" maxlength="4096" autocomplete="new-password" spellcheck="false">
+          <div class="actions">
+            <button class="button primary" type="submit">保存</button>
+            <button class="button secondary" type="button" data-action="test">测试连接</button>
+            <button class="button quiet" type="button" data-action="disable">停用凭据</button>
+          </div>
+          <p class="feedback provider-result" role="status"></p>
+        </form>
+        <form class="panel provider" data-provider="brave" autocomplete="off">
+          <div class="provider-heading"><h3>Brave Search</h3><span class="status" data-state="loading">正在读取</span></div>
+          <p>查找已被网页索引收录的 X 公开帖子。</p>
+          <label for="brave-token">API Key</label>
+          <input id="brave-token" name="token" type="password" placeholder="输入密钥更新" maxlength="4096" autocomplete="new-password" spellcheck="false">
+          <div class="actions">
+            <button class="button primary" type="submit">保存</button>
+            <button class="button secondary" type="button" data-action="test">测试连接</button>
+            <button class="button quiet" type="button" data-action="disable">停用凭据</button>
+          </div>
+          <p class="feedback provider-result" role="status"></p>
+        </form>
+      </div>
+      <div class="fallback"><strong>网页工作台</strong><span>使用已登录的 X 浏览器会话搜索。热度基于可读取的帖子互动数据。</span></div>
+    </section>
+    <section class="section" id="translation" aria-labelledby="translation-title">
+      <div class="section-heading">
+        <span class="section-icon dark" aria-hidden="true">译</span>
+        <div><h2 id="translation-title">翻译引擎与大模型配置</h2><p>自动将英文/外文 X 帖子翻译为简体中文（用于中文截图与抖音文案），保存后立即生效，无需重启服务。发布故障分析也使用这里配置的大模型。</p></div>
+      </div>
+      <form class="panel work-form" id="translation-form" autocomplete="off">
+        <div class="provider-heading">
+          <h3>翻译策略</h3>
+          <span class="status" id="translation-status" data-state="loading">正在读取</span>
+        </div>
+        <div class="fields-grid">
+          <div>
+            <label for="translation-provider">翻译模式</label>
+            <select id="translation-provider">
+              <option value="auto">自动（优先大模型，失败自动兜底免费翻译）</option>
+              <option value="llm">仅使用大模型（OpenAI 兼容接口）</option>
+              <option value="google">仅使用内置免费翻译（免 Key）</option>
+            </select>
+          </div>
+          <div>
+            <label for="translation-preset">快捷预设</label>
+            <select id="translation-preset">
+              <option value="">保持当前 / 自定义</option>
+              <option value="deepseek">DeepSeek（deepseek-chat）</option>
+              <option value="openai">OpenAI（gpt-4o-mini）</option>
+              <option value="openrouter">OpenRouter（gemini-2.0-flash）</option>
+              <option value="siliconflow">硅基流动（Qwen2.5-7B-Instruct）</option>
+              <option value="ollama">本机 Ollama（qwen2.5:7b）</option>
+            </select>
+          </div>
+          <div>
+            <label for="llm-model">模型名称</label>
+            <input id="llm-model" maxlength="120" placeholder="例如：deepseek-chat / gpt-4o-mini" spellcheck="false">
+          </div>
+        </div>
+        <div class="fields-grid">
+          <div>
+            <label for="llm-base-url">接口地址（Base URL）</label>
+            <input id="llm-base-url" type="url" maxlength="500" placeholder="https://api.deepseek.com/v1" spellcheck="false">
+          </div>
+          <div>
+            <label for="llm-api-key">大模型 API Key</label>
+            <input id="llm-api-key" type="password" maxlength="4096" placeholder="输入 Key（留空则保留已保存的 Key）" autocomplete="new-password" spellcheck="false">
+          </div>
+        </div>
+        <div class="actions">
+          <button class="button primary" type="submit">保存翻译配置</button>
+          <button class="button secondary" type="button" id="translation-test">测试翻译</button>
+          <button class="button quiet" type="button" id="translation-clear-key">清除 API Key</button>
+        </div>
+        <p class="feedback" id="translation-result" role="status"></p>
+      </form>
+    </section>
+    <section class="section" id="logs" aria-labelledby="logs-title">
+      <div class="section-heading">
+        <span class="section-icon dark" aria-hidden="true">志</span>
+        <div><h2 id="logs-title">系统运行日志</h2><p>实时查看本机服务 HTTP、自动翻译与抖音发布执行日志，无需打开终端排查。</p></div>
+      </div>
+      <div class="panel work-form">
+        <div class="provider-heading">
+          <p class="meta" id="logs-meta">正在读取日志…</p>
+          <div class="actions">
+            <label class="inline-check"><input type="checkbox" id="logs-errors-only">仅看错误与慢请求</label>
+            <button class="button secondary" type="button" id="logs-refresh">刷新日志</button>
+          </div>
+        </div>
+        <pre class="log-viewer" id="service-log-box">正在加载运行日志…</pre>
+      </div>
+    </section>
+    </section>

@@ -15,8 +15,8 @@ import { WebAssets } from '../dist/web-assets.js';
 
 // 1x1 valid PNG
 const samplePng = Buffer.from(
-  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cf0000000301010018dd8db00000000049454e44ae426082',
-  'hex',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWNwyDvxHwAE3gJ2bs6OYwAAAABJRU5ErkJggg==',
+  'base64',
 );
 
 test('截图切片：防尾部碎图，最后一张小于 200px 直接舍弃', () => {
@@ -166,14 +166,14 @@ test('全自动流水线：双语归档、规则模板生成、自动配乐提�
       titleSuffix: '',
       bodyTemplate: '{{text}}\n来源：{{author}} {{url}}',
       autoTopics: true,
-      extraTopics: ['科技'],
+      extraTopics: ['科技', '工具', '工程', '超出上限'],
     },
     music: { mode: 'recommended', onMissing: 'skip' },
     visibility: 'private',
   });
   assert.equal(generated.title, '【精选】AI 智能体正在改变工作流！');
   assert.match(generated.description ?? '', /Alice/);
-  assert.deepEqual(generated.topics, ['AI', '效率', '科技']);
+  assert.deepEqual(generated.topics, ['AI', '效率', '科技', '工具', '工程']);
 
   // 2. 通过 HTTP API 保存全自动配置并立即运行
   const post = (path, body) => fetch(dashboard.url + path, {

@@ -17,6 +17,7 @@ test('配置中心连接账号并在浏览器保存与停用凭据', {timeout:25
   const agent = {
     douyin_accounts:()=>accounts,
     douyin_drafts:()=>[],
+    douyin_works:async()=>({jobs:[],works:[]}),
     douyin_connect(input) {
       calls.push(input);
       if (input.expectedHandle) {
@@ -135,4 +136,60 @@ test('已有 .env 和收藏沿用，停用覆盖旧凭据', async t => {
   settings.save({xToken:null});
   assert.equal(settings.getCredentials().xToken,undefined);
   after.close();
+});
+
+test('九个页面共用固定工作区，窄屏不横向溢出，编辑弹窗的底部操作可达', {timeout:25_000}, async t => {
+  const root = await mkdtemp(join(tmpdir(),'workspace-layout-'));
+  const trends = new Trends(new TrendSettings(root));
+  const dashboard = await startDashboard({douyin_accounts:()=>[],douyin_drafts:()=>[]},trends,0);
+  const browser = await chromium.launch({channel:'chrome',headless:true});
+  t.after(async()=>{
+    await browser.close();
+    await new Promise(resolve=>dashboard.server.close(resolve));
+    trends.close();
+    await rm(root,{recursive:true,force:true});
+  });
+
+  const page = await browser.newPage();
+  await page.goto(dashboard.url);
+  const routes = ['search','blog','music','collection','publish','automation','works','comments','settings'];
+  for (const viewport of [{width:1440,height:900},{width:1024,height:768},{width:390,height:844}]) {
+    await page.setViewportSize(viewport);
+    let desktopBounds;
+    for (const route of routes) {
+      await page.evaluate(hash=>{location.hash=hash;},route);
+      await page.locator(`[data-screen="${route}"]`).waitFor();
+      const geometry=await page.locator('#workspace').evaluate(node=>({
+        bounds:{width:node.offsetWidth,height:node.offsetHeight},
+        overflow:Math.max(document.documentElement.scrollWidth-innerWidth, node.scrollWidth-node.clientWidth),
+        scroll:getComputedStyle(node).overflowY,
+      }));
+      assert.ok(geometry.overflow <= 1,`${route} at ${viewport.width}: ${JSON.stringify(geometry)}`);
+      if(viewport.width>=1024) {
+        desktopBounds ??= geometry.bounds;
+        assert.deepEqual(geometry.bounds,desktopBounds,route);
+        assert.equal(geometry.bounds.height,viewport.height);
+        assert.equal(geometry.scroll,'auto');
+      }
+    }
+  }
+
+  const layout=await page.evaluate(async()=>{
+    const ui=await import('/workspace-ui.js');
+    const {dialog,body}=ui.openModal('长表单',{size:'editor'});
+    const form=document.createElement('form');
+    const disabled=ui.button('不可用',()=>{});
+    disabled.disabled=true;
+    const save=ui.button('保存',()=>{});
+    for(let i=0;i<35;i++) form.append(ui.el('p',`正文段落 ${i}`));
+    form.append(ui.modalActions(disabled,save));
+    body.append(form);
+    await ui.action(form,ui.feedback(),async()=>({message:'验证'}));
+    const frame=dialog.getBoundingClientRect();
+    const button=save.getBoundingClientRect();
+    return {excluded:disabled.disabled, enabled:!save.disabled, bottom:button.bottom, limit:frame.bottom};
+  });
+  assert.equal(layout.excluded,true);
+  assert.equal(layout.enabled,true);
+  assert.ok(layout.bottom<=layout.limit+1,JSON.stringify(layout));
 });

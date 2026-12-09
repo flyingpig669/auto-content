@@ -24,6 +24,7 @@ async function fixture(t) {
       return {supported:!time || state.native, visibilityLabel:'公开', formSummary:content.title};
     },
     async works(account, expected, page) {
+      await state.listGate;
       if (expected !== state.handle) throw Error('identity mismatch');
       return page === 1 ? state.rows : [];
     },
@@ -31,6 +32,7 @@ async function fixture(t) {
       beforeClick();
       state.clicks++;
       if (state.outcome === 'before-result') throw Error('network error');
+      if (state.outcome === 'receipt-only') return '发布成功';
       state.rows.unshift(work(String(10000+state.clicks), content.title, scheduledAt ? 'scheduled' : 'reviewing', scheduledAt));
       if (state.outcome === 'verify-after-click') throw new VerificationRequired();
       if (state.outcome === 'after-result') throw Error('network error');
@@ -104,6 +106,47 @@ test('点击后断线，重启只回查并发现作品', async t => {
   assert.equal(state.clicks, 1);
 });
 
+test('发布回执与作品回查分开记录，平台确认后才显示已发布', async t => {
+  const {agent, state} = await fixture(t);
+  const entry = await prepared(agent);
+  state.outcome = 'receipt-only';
+  const pending = await agent.douyin_submit(entry);
+  assert.equal(pending.state, 'submitted');
+  assert.equal(pending.receipt, '发布成功');
+  assert.match(pending.message, /暂无唯一匹配/);
+  state.rows = [work('10001', article.title, 'published')];
+  const actual = await agent.douyin_job({submissionId:entry.submissionId, refresh:true});
+  assert.equal(actual.state, 'published');
+  assert.equal(state.clicks, 1);
+});
+
+test('待核实任务支持回填人工发布结果，记录跨重启保留且不会再次提交', async t => {
+  const {agent, state, restart} = await fixture(t);
+  const known = await prepared(agent);
+  state.outcome = 'receipt-only';
+  const pending = await agent.douyin_submit(known);
+  assert.equal(pending.canManuallyReview,true);
+  const confirmed = await agent.douyin_record_manual_result(known.submissionId, {
+    result:'published',note:'后台已看到作品',workUrl:'https://www.douyin.com/video/10001',
+  });
+  assert.equal(confirmed.state,'published');
+  assert.equal(confirmed.canManuallyReview,false);
+  assert.equal(confirmed.manualReview.note,'后台已看到作品');
+  const restored=restart();
+  assert.deepEqual((await restored.douyin_job({submissionId:known.submissionId,refresh:true})).manualReview,confirmed.manualReview);
+  await assert.rejects(restored.douyin_record_manual_result(known.submissionId,{result:'not_published'}),/只有发布结果待核实/);
+  assert.equal(state.clicks,1);
+
+  const missing = await prepared(restored,{...article,title:'核实后未发布'});
+  state.outcome='before-result';
+  const uncertain = await restored.douyin_submit(missing);
+  assert.equal(uncertain.state,'unknown');
+  const notPublished = await restored.douyin_record_manual_result(missing.submissionId,{result:'not_published'});
+  assert.equal(notPublished.state,'failed');
+  assert.equal(notPublished.manualReview.result,'not_published');
+  assert.equal(state.clicks,2);
+});
+
 test('本机排期回退、改期、持久化、同账号重复调度以及错过窗口', async t => {
   const {agent, state, restart} = await fixture(t);
   state.native = false;
@@ -136,6 +179,9 @@ test('原生排期用作品 ID 核对改期与取消', async t => {
   const changed = await agent.douyin_submit(await agent.douyin_confirm(change));
   assert.equal(changed.state,'updated');
   assert.equal(changed.work.scheduledAt, Date.parse(at(180)));
+  const checked = await agent.douyin_job({submissionId:entry.submissionId, refresh:true});
+  assert.equal(checked.scheduledAt, Date.parse(at(180)));
+  assert.equal(checked.scheduledAtBeijing, '2026-12-06 16:00');
   const cancel = await agent.douyin_schedule_change({account:'main', target, action:{type:'cancel'}});
   assert.equal((await agent.douyin_submit(await agent.douyin_confirm(cancel))).state, 'cancelled');
 });
@@ -187,4 +233,34 @@ test('未知发布故障向模型提交诊断类型，并在错误里显示建�
   }));
   assert.match(await diagnose('提交前检查', '页面控件异常'), /检查发布控件/);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('抖音新草稿限制五个话题，历史草稿保留前五个', async t => {
+  const topics = ['一', '二', '三', '四', '五', '六'];
+  const schema = tools.douyin_save_draft.schema;
+  assert.equal(schema.safeParse({account:'main',content:{...article,topics}}).success, false);
+  assert.equal(schema.safeParse({account:'main',content:{...article,topics:topics.slice(0,5)}}).success, true);
+  const {agent,currentStore} = await fixture(t);
+  const draft = await agent.douyin_save_draft({account:'main',content:article});
+  currentStore().db.prepare('UPDATE drafts SET content=? WHERE id=?').run(JSON.stringify({...article,topics}),draft.id);
+  const preview = await agent.douyin_preview({draftId:draft.id,mode:'auto'});
+  assert.deepEqual(preview.content.topics,topics.slice(0,5));
+});
+
+test('网页查询等待时，本机排期仍能独立返回', {timeout:2000}, async t => {
+  const {agent,state} = await fixture(t);
+  const {submissionId} = await prepared(agent,article,at(15),'local');
+  await agent.douyin_submit({submissionId});
+  const gate=Promise.withResolvers();
+  state.listGate=gate.promise;
+  const platform=agent.douyin_works({account:'main',page:1,source:'platform'});
+  try {
+    const local=await agent.douyin_works({account:'main',page:1,source:'local'});
+    assert.equal(local.jobs[0].submissionId,submissionId);
+    assert.equal(local.jobs[0].scheduledAt,Date.parse(at(15)));
+    assert.equal(local.works,null);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual((await platform).jobs,[]);
 });

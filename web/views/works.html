@@ -1,0 +1,46 @@
+    <section class="screen" data-screen="works" hidden>
+      <header class="heading">
+        <div>
+          <span class="eyebrow">Schedule & Works</span>
+          <h1>作品与排期</h1>
+          <p>按时间轴集中管理待发布排期、回查抖音审核状态，并支持一键改期或取消排期。</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="button secondary" id="works-open-queue">查看实时发布队列</button>
+        </div>
+      </header>
+      <div class="overview overview-4" aria-label="作品与排期概览">
+        <article><span>待执行排期</span><strong id="works-stat-scheduled">0</strong></article>
+        <article><span>审核与执行中</span><strong id="works-stat-active">0</strong></article>
+        <article><span>本页平台作品</span><strong id="works-stat-published">0</strong></article>
+        <article><span>异常 / 失败</span><strong id="works-stat-failed">0</strong></article>
+      </div>
+      <form class="panel work-form" id="works-form">
+        <div class="fields-grid">
+          <div><label for="works-account">抖音账号</label><select id="works-account" data-douyin-accounts></select></div>
+          <div><label for="works-page">作品页码</label><input id="works-page" type="number" min="1" max="20" value="1" required></div>
+          <div>
+            <label for="works-filter">筛选状态</label>
+            <select id="works-filter">
+              <option value="all">全部作品与任务</option>
+              <option value="scheduled">仅看排期中</option>
+              <option value="active">审核中 / 队列中</option>
+              <option value="submitted">已提交</option>
+              <option value="published">发布成功</option>
+              <option value="unknown">结果待核实</option>
+              <option value="receipt_pending">发布成功回执 · 待核实</option>
+              <option value="manual">人工核实记录</option>
+              <option value="failed">失败 / 错过 / 已取消</option>
+            </select>
+          </div>
+          <div><label for="works-search">按标题筛选</label><input id="works-search" maxlength="80" placeholder="输入关键词过滤"></div>
+        </div>
+        <div class="actions">
+          <button class="button primary" type="button" id="works-query-local">刷新本机排期</button>
+          <button class="button primary" type="submit" id="works-query-platform">查询抖音作品与排期</button>
+        </div>
+        <p id="works-local-feedback" class="feedback" role="status"></p>
+        <p id="works-feedback" class="feedback" role="status"></p>
+      </form>
+      <div id="works-results" class="results"></div>
+    </section>

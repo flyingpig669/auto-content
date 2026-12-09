@@ -1,11 +1,16 @@
-import { button, el, externalLink, formatTime } from './workspace-ui.js';
+import { douyinHosts, manualReviewButton, manualReviewDetails, publicationDisplayState, publicationLookupResult, publicationScheduleTime, publicationStatusBadge, publicationStates } from './publishing-ui.js';
+import { button, el, externalLink, formatTime, resultCard } from './workspace-ui.js';
+import { publicationControls } from './wechat.js';
 
-const douyinHosts = ['www.douyin.com', 'douyin.com', 'creator.douyin.com'];
 const kindLabels = {
   archive_publish: '素材一键发布',
   direct_publish: '草稿直发',
   automation_run: '全自动流水线',
   douyin_comment_reply: '抖音评论回复',
+  wechat_draft: '公众号草稿',
+  wechat_publish: '公众号发表',
+  wechat_browser_draft: '公众号网页草稿',
+  wechat_browser_publish: '公众号网页发表',
 };
 const statusLabels = {
   queued: '排队中',
@@ -13,6 +18,11 @@ const statusLabels = {
   completed: '已完成',
   failed: '执行失败',
   cancelled: '已取消',
+};
+const recoveryHints = {
+  caption: '抖音文案超过编辑器限制。退回待发后用 AI 润色压缩，或手动缩短再入队。',
+  music: '指定配乐不可用。退回待发后换一首配乐，或选择不配乐。',
+  schedule: '排期时间已过。退回待发后重新设置未来的发布时间。',
 };
 
 function formatDuration(start, end) {
@@ -22,7 +32,7 @@ function formatDuration(start, end) {
   return `${sec}s`;
 }
 
-export function mountQueue({ api, byId, message, action, onStatusChanged }) {
+export function mountQueue({ api, byId, message, action, onStatusChanged }, { onReturnToStaging } = {}) {
   const list = byId('queue-list');
   const feedback = byId('queue-feedback');
   const verificationBanner = byId('queue-verification');
@@ -56,9 +66,9 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
     const verification = items.find(item => item.verificationMessage);
     if (verificationBanner) {
       verificationBanner.hidden = !verification;
-      const currentId = verification?.id ?? '';
-      if (verificationBanner.dataset.task !== currentId) {
-        verificationBanner.dataset.task = currentId;
+      const currentTask = verification ? `${verification.id}:${verification.verificationMessage}` : '';
+      if (verificationBanner.dataset.task !== currentTask) {
+        verificationBanner.dataset.task = currentTask;
         verificationBanner.replaceChildren();
         if (verification) {
           verificationBanner.append(el('strong', '发布已暂停 · 等待人工验证'));
@@ -139,16 +149,17 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
       return;
     }
     for (const item of snapshot.items) {
-      const card = el('article', undefined, 'panel result-card');
+      const card = resultCard();
       const head = el('header');
       const left = el('div', undefined, 'badge-row');
       const held = item.paused || snapshot.config?.paused;
+      const outcome = item.publication && !['queued', 'running'].includes(item.status) ? publicationDisplayState(item.publication) : null;
       const status = item.requiresReview ? '待人工核对'
         : item.waitingForResume || (held && item.status === 'queued') ? '已暂停'
           : held && item.status === 'running' ? '暂停已请求'
             : statusLabels[item.status] ?? item.status;
-      const statusBadge = el('span', status, 'tag-badge');
-      statusBadge.dataset.tone = item.status === 'completed'
+      const statusBadge = outcome ? publicationStatusBadge(outcome) : el('span', status, 'tag-badge');
+      if (!outcome) statusBadge.dataset.tone = item.status === 'completed'
         ? 'ok'
         : item.status === 'failed' || item.status === 'cancelled'
           ? 'warn'
@@ -170,6 +181,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
       card.append(head);
 
       card.append(el('strong', item.title));
+      if (outcome === 'scheduled') card.append(publicationScheduleTime(item.publication.scheduledAtBeijing));
 
       const track = el('div', undefined, 'progress-track');
       const fill = el('div', undefined, 'progress-fill');
@@ -185,29 +197,55 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
       ].filter(Boolean);
       card.append(el('p', detailParts.join(' · '), 'meta'));
 
-      if (item.error) {
+      const endedWithoutSuccess = ['failed', 'cancelled'].includes(item.status) && !item.requiresReview;
+      if (item.failureAction && item.error) {
+        card.append(el('p', item.error.split('\n', 1)[0], 'run-item-error'));
+        if (recoveryHints[item.failureAction]) card.append(el('p', recoveryHints[item.failureAction], 'meta'));
+      } else if (outcome && item.publication.message) {
+        card.append(el('p', item.publication.message, ['unknown','receipt_pending'].includes(outcome) ? 'run-item-error' : 'meta'));
+      } else if (!outcome && item.error) {
         card.append(el('p', item.error, 'run-item-error'));
-      } else if (item.message) {
+      } else if (!outcome && item.message) {
         card.append(el('p', item.message, 'meta'));
       }
+
+      const reviewDetails = manualReviewDetails(item.publication?.manualReview);
+      if (reviewDetails) card.append(el('p', reviewDetails, 'meta'));
 
       const actions = el('div', undefined, 'actions');
       const rowFeedback = el('p', '', 'feedback');
       rowFeedback.setAttribute('role', 'status');
-      if (item.workUrl) {
+      if (item.kind === 'wechat_browser_draft' || item.kind === 'wechat_browser_publish') {
+        const work = item.workUrl && externalLink('查看公众号作品', item.workUrl, ['mp.weixin.qq.com']);
+        if (work) actions.append(work);
+        actions.append(button('打开公众号专用 Chrome', () => action(actions, rowFeedback, async () => {
+          await api('/api/wechat/browser/open', {});
+          return { message: '已打开公众号专用 Chrome。' };
+        }), 'secondary'));
+      } else if (item.kind === 'wechat_draft' || item.kind === 'wechat_publish') {
+        actions.append(publicationControls({ api, action }, { workUrl: item.workUrl, publishId: item.submissionId }, rowFeedback));
+      } else if (item.workUrl) {
         const link = externalLink('查看抖音作品', item.workUrl, douyinHosts);
         if (link) actions.append(link);
-      } else if (item.submissionId && (item.status === 'completed' || item.requiresReview)) {
-        actions.append(button('回查作品链接', () => action(actions, rowFeedback, async () => {
+      }
+      const isDouyin = ['direct_publish', 'archive_publish', 'automation_run'].includes(item.kind);
+      if (isDouyin && item.submissionId && !item.publication?.manualReview && (item.status === 'completed' || item.requiresReview)) {
+        actions.append(button('回查发布状态', () => action(actions, feedback, async () => {
           const job = await api('/api/douyin/job', { submissionId: item.submissionId, refresh: true });
-          const url = job.work?.link || (job.work?.id ? `https://www.douyin.com/video/${job.work.id}` : '');
-          if (url) {
-            const link = externalLink('查看抖音作品', url, douyinHosts);
-            if (link) actions.prepend(link);
-            return { message: '已获取作品链接。' };
-          }
-          return { message: job.message || `当前状态：${job.state}，平台暂未生成链接。` };
+          const result = publicationLookupResult(job);
+          if (!job.refreshError) await refresh();
+          return result;
         }), 'secondary'));
+      }
+      if (isDouyin && item.submissionId && item.publication?.canManuallyReview) {
+        actions.append(manualReviewButton({
+          api, action, submissionId:item.submissionId, title:item.title,
+          onSaved({ job, queue, collectionWarning }) {
+            applySnapshot(queue);
+            onStatusChanged?.();
+            message(feedback, collectionWarning ?? publicationStates[publicationDisplayState(job)], Boolean(collectionWarning));
+          },
+        }));
       }
       if (['queued', 'running'].includes(item.status)) {
         actions.append(button(item.verificationMessage ? '已完成验证，恢复任务' : item.paused ? '恢复任务' : '暂停任务', () => action(actions, rowFeedback, async () => {
@@ -216,19 +254,48 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
           return { message: item.paused ? '已请求恢复任务。' : '已请求暂停任务。' };
         }), 'secondary'));
       }
-      if (item.status === 'queued') {
+      if (held && (item.status === 'queued' || (item.status === 'running' && item.waitingForResume))) {
+        actions.append(button('删除任务', () => action(actions, feedback, async () => {
+          if (!window.confirm('删除这个暂停的队列任务？已提交到平台的内容可在平台后台核对。')) {
+            return { message: '' };
+          }
+          const res = await api('/api/queue/delete', { id: item.id });
+          applySnapshot(res.queue);
+          return { message: '已删除暂停的队列任务。' };
+        }), 'danger'));
+      } else if (item.status === 'queued') {
         actions.append(button('取消排队', () => action(actions, rowFeedback, async () => {
           const res = await api('/api/queue/cancel', { id: item.id });
           applySnapshot(res.queue);
           return { message: '已取消排队。' };
         }), 'danger'));
       }
-      if (!item.requiresReview && !['automation_run', 'douyin_comment_reply'].includes(item.kind) && (item.status === 'failed' || item.status === 'cancelled')) {
+      if (endedWithoutSuccess && item.collectionId && !item.returnedToStaging && !item.retryTaskId) {
+        actions.append(button('退回待发配置', () => action(actions, feedback, async () => {
+          const result = await api('/api/collection/return-failed', { taskId: item.id });
+          applySnapshot(result.queue);
+          await onReturnToStaging?.(item.collectionId);
+          onStatusChanged?.();
+          return { message: '已退回待发。修改配置后可重新入队。' };
+        }), 'primary'));
+      }
+      if (endedWithoutSuccess && !item.failureAction && !item.restored && !item.returnedToStaging && !item.retryTaskId &&
+        !['automation_run', 'douyin_comment_reply'].includes(item.kind)) {
         actions.append(button('重试任务', () => action(actions, rowFeedback, async () => {
           const res = await api('/api/queue/retry', { id: item.id });
           applySnapshot(res.queue);
           return { message: '已重新加入队列。' };
         }), 'primary'));
+      }
+      if (endedWithoutSuccess) {
+        actions.append(button('删除任务记录', () => {
+          if (!window.confirm(`删除队列记录「${item.title}」？收藏素材会保留。`)) return;
+          void action(actions, feedback, async () => {
+            const result = await api('/api/queue/delete-failed', { id: item.id });
+            applySnapshot(result.queue);
+            return { message: '已删除任务记录。' };
+          });
+        }, 'danger'));
       }
       if (actions.childElementCount) card.append(actions, rowFeedback);
       list.append(card);
@@ -253,7 +320,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
     const prevActive = lastActiveCount;
     snapshot = next;
     if (pauseButton) {
-      pauseButton.textContent = next.config?.paused ? '恢复全部' : '暂停全部';
+      pauseButton.textContent = next.config?.paused ? '恢复即时队列' : '暂停即时队列';
       pauseButton.setAttribute('aria-pressed', String(Boolean(next.config?.paused)));
     }
     lastActiveCount = next.counts?.active ?? 0;
@@ -310,7 +377,8 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }) {
   byId('queue-clear')?.addEventListener('click', () => action(byId('queue-clear').parentElement, feedback, async () => {
     const res = await api('/api/queue/clear', {});
     applySnapshot(res.queue);
-    return { message: `已清理 ${res.removed} 条已结束任务。` };
+    const retained = res.queue.items.filter(item => item.requiresReview).length;
+    return { message: `已清理 ${res.removed} 条已结束任务。${retained ? `保留 ${retained} 条待核实记录。` : ''}` };
   }));
 
   void refresh();

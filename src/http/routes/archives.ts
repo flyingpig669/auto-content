@@ -3,8 +3,10 @@ import type { AutomationEngine } from '../../automation.js';
 import { composeGalleryContent, truncateUtf16 } from '../../automation.js';
 import type { DashboardAgent } from '../../dashboard.js';
 import { accountName, bilingualConfig, musicConfig, UserAction } from '../../model.js';
+import type { PublishQueue } from '../../queue.js';
 import { archiveCapture, archiveMatches, archiveTags, archiveTranslation, archiveUrl, maxCaptureBody } from '../../trends/archive.js';
 import type { Archives } from '../../trends/archive.js';
+import { canonicalPost } from '../../trends/search.js';
 import type { Trends } from '../../trends/tools.js';
 import { looksChinese, translateToChinese } from '../../trends/translator.js';
 import type { XBrowser } from '../../trends/x-browser.js';
@@ -36,10 +38,11 @@ export function registerArchiveRoutes(
     archives: Archives;
     trends?: Trends;
     automation?: AutomationEngine;
+    queue: PublishQueue;
     xBrowser?: Pick<XBrowser, 'open' | 'search' | 'status'> & Partial<Pick<XBrowser, 'capture'>>;
   },
 ) {
-  const { agent, archives, trends, automation, xBrowser } = deps;
+  const { agent, archives, trends, automation, xBrowser, queue } = deps;
 
   app.get('/api/trends/archives', async ctx => {
     ctx.json(200, (await archives.list(false)).map(archiveView));
@@ -70,6 +73,7 @@ export function registerArchiveRoutes(
 
   app.post('/api/trends/archives/clear', async ctx => {
     const { permanent } = await ctx.body(z.strictObject({ permanent: z.boolean().default(false) }));
+    if (!permanent && queue.hasActiveArchiveTask()) throw new UserAction('有 X 素材仍被发布任务使用，请先处理队列任务。');
     ctx.json(200, await archives.clear(permanent));
   });
 
@@ -100,6 +104,36 @@ export function registerArchiveRoutes(
     ctx.json(200, { total: list.length, translated, skipped, failed });
   });
 
+  app.post('/api/trends/archives/resolve-links', async ctx => {
+    const { links } = await ctx.body(z.strictObject({
+      links: z.string().trim().min(1, '请输入至少一条 X 原帖链接。').max(25_000),
+    }));
+    const entries = links.split(/[\s,，;；、]+/u).filter(Boolean);
+    if (entries.length > 50) throw new UserAction('一次最多处理 50 条链接，请分批粘贴。');
+    const seen = new Set<string>();
+    const valid = [];
+    const invalid = [];
+    let duplicates = 0;
+    for (const entry of entries) {
+      const post = canonicalPost(entry);
+      if (!post?.id) {
+        invalid.push(entry);
+        continue;
+      }
+      if (seen.has(post.id)) {
+        duplicates++;
+        continue;
+      }
+      seen.add(post.id);
+      valid.push({ ...post, id: post.id });
+    }
+    const posts = await Promise.all(valid.map(async post => ({
+      ...post,
+      archived: Boolean(await archives.get(post.id)),
+    })));
+    ctx.json(200, { posts, invalid, duplicates });
+  });
+
   app.post('/api/trends/archives/capture', async ctx => {
     const { url } = await ctx.body(archiveUrl);
     if (!xBrowser?.capture) throw new UserAction('专用 Chrome 截图服务不可用。');
@@ -122,6 +156,9 @@ export function registerArchiveRoutes(
     const sub = ctx.params.sub ?? '';
     if (sub === 'delete' || sub === 'restore' || sub === 'purge') {
       await ctx.body(z.strictObject({}));
+      if (sub !== 'restore' && queue.hasActiveArchiveTask(id)) {
+        throw new UserAction('素材仍被发布任务使用，请先处理原任务。');
+      }
       ctx.json(200, await (sub === 'delete' ? archives.remove(id) : sub === 'restore' ? archives.restore(id) : archives.purge(id)));
       return;
     }

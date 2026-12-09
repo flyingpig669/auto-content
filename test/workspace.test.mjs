@@ -6,6 +6,7 @@ import {mkdtemp,readFile,readdir,rm,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {chromium} from 'playwright';
+import {PNG} from 'pngjs';
 import {Agent} from '../dist/agent.js';
 import {Store} from '../dist/store.js';
 import {startDashboard} from '../dist/dashboard.js';
@@ -215,14 +216,175 @@ test('网页工作台无需 AI 即可搜索、收藏、预览提交和管理排�
   assert.ok((await readdir(archive)).includes('原版-02.png'));
   assert.ok((await readdir(archive)).every(name=>!name.startsWith('简体-')));
   const png=await readFile(join(archive,'原版-01.png'));
-  assert.equal(png.readUInt32BE(16),612);
+  const screenshot=PNG.sync.read(png);
+  assert.equal(screenshot.width,686);
+  const pixel=x=>[...screenshot.data.subarray(x*4,x*4+4)];
+  assert.deepEqual(pixel(36),[0,0,0,255]);
+  assert.deepEqual(pixel(649),[0,0,0,255]);
   const image=page.locator('#collection-results img').first();
-  assert.equal(await image.evaluate(async node=>{await node.decode();return node.naturalWidth;}),612);
+  assert.equal(await image.evaluate(async node=>{await node.decode();return node.naturalWidth;}),686);
+  const rawPng = new PNG({width:100,height:2});
+  rawPng.data.fill(Buffer.from([64,110,200,255]));
+  const encoded = PNG.sync.write(rawPng).toString('base64');
+  const imported = await fetch(base+'/import',{
+    method:'POST',
+    headers:{origin:dashboard.url,'content-type':'application/json'},
+    body:JSON.stringify({url:'https://x.com/example/status/9999',text:'常用浏览器原帖',language:'zh',
+      authorName:'示例',publishedAt:new Date().toISOString(),originals:[encoded],translated:[encoded]}),
+  });
+  assert.equal(imported.status,200);
+  for(const name of ['原版-01.png','中文-01.png']) {
+    const padded=PNG.sync.read(await readFile(join(root,'trends','archives','9999',name)));
+    assert.equal(padded.width,112);
+    assert.deepEqual([...padded.data.subarray(20,28)],[0,0,0,255,64,110,200,255]);
+    assert.deepEqual([...padded.data.subarray(424,428)],[0,0,0,255]);
+  }
+  const collectionApi=(path,body)=>fetch(dashboard.url+'/api/collection'+path,{
+    method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},body:JSON.stringify(body),
+  });
+  assert.equal((await collectionApi('/col-x-9999/stage',{stage:'staging'})).status,200);
+  await page.getByRole('link',{name:'X 内容搜索',exact:true}).click();
+  await page.getByRole('link',{name:'收藏管理',exact:true}).click();
+  const statusFilter=page.getByLabel('流转状态');
+  const collectionCards=page.locator('#collection-results .collection-card');
+  await collectionCards.first().waitFor();
+  assert.equal(await statusFilter.inputValue(),'collected');
+  assert.equal(await collectionCards.count(),1);
+  let aiDraft = '字'.repeat(501);
+  await page.route('**/api/blogs/generate', route => route.fulfill({
+    json:{ markdown:aiDraft, bodyLength:{ min:1, max:500 } },
+  }));
+  await collectionCards.first().getByRole('button',{name:'编辑文案与图片顺序'}).click();
+  const editor=page.getByRole('dialog',{name:/精修作品/});
+  const caption=editor.locator('#col-edit-body');
+  const captionCount=editor.locator('#col-edit-body-count');
+  await caption.fill('原有正文');
+  await editor.locator('#col-edit-topics').fill('话题');
+  assert.match(await captionCount.innerText(), /正文 4 字 · 含话题 8 \/ 1000/u);
+  await editor.getByLabel('AI 正文最多字数（可选）').fill('500');
+  const rewrite=editor.getByRole('button',{name:'AI 改写正文'});
+  const accept=editor.getByRole('button',{name:'接受 AI 建议'});
+  await rewrite.click();
+  await editor.getByText('AI 正文 501 字 · 目标 1–500 字 · 未达到目标范围',{exact:true}).waitFor();
+  assert.equal(await caption.inputValue(),'原有正文');
+  await accept.click();
+  assert.equal((await caption.inputValue()).length,501);
+
+  aiDraft='字'.repeat(998);
+  await rewrite.click();
+  await accept.click();
+  await editor.getByText(/当前 1002 字/u).waitFor();
+  assert.equal((await caption.inputValue()).length,501);
+  await editor.getByLabel('作品正文',{exact:true}).fill('字'.repeat(996));
+  await accept.click();
+  assert.equal((await caption.inputValue()).length,996);
+  assert.match(await captionCount.innerText(), /含话题 1000 \/ 1000/u);
+  await editor.getByRole('button',{name:'关闭',exact:true}).click();
+  await page.unroute('**/api/blogs/generate');
+
+  await statusFilter.selectOption('staging');
+  await page.locator('#collection-results').getByText('已推送发布管理',{exact:true}).waitFor();
+  assert.equal(await page.locator('#collection-results').getByRole('button',{name:'移回收藏'}).count(),0);
+  await statusFilter.selectOption('all');
+  const cardSizes=await collectionCards.evaluateAll(cards=>cards.map(card=>[card.offsetWidth,card.offsetHeight]));
+  assert.equal(cardSizes.length,2);
+  assert.ok(cardSizes[0].every((size,index)=>Math.abs(size-cardSizes[1][index])<=1));
+  await page.getByLabel('全选当前筛选').check();
+  await page.getByText('已选 2 / 2',{exact:true}).waitFor();
+  await statusFilter.selectOption('collected');
+  await page.getByText('已选 1 / 1',{exact:true}).waitFor();
+  await page.getByLabel('全选当前筛选').uncheck();
+  await page.getByRole('link',{name:'发布管理',exact:true}).click();
+  const staging=page.locator('#staging-list');
+  await staging.getByRole('button',{name:'返回收藏',exact:true}).click();
+  await staging.getByText(/待发配置台为空/).waitFor();
+  assert.ok((await fetch(dashboard.url+'/api/collection').then(r=>r.json())).items
+    .some(item=>item.id==='col-x-9999' && item.stage==='collected'));
+  const beforeLengthCheck=dashboard.queue.snapshot().counts.total;
+  const overLimit=await fetch(dashboard.url+'/api/queue/enqueue',{
+    method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},
+    body:JSON.stringify({kind:'direct_publish',account:'main',content:{
+      kind:'gallery', title:'超长文案', description:'字'.repeat(1000), topics:['话题'],
+      images:['/unused.png'], visibility:'private',
+    }}),
+  });
+  assert.equal(overLimit.status,400);
+  assert.match((await overLimit.json()).error,/当前 1004 字/u);
+  assert.equal(dashboard.queue.snapshot().counts.total,beforeLengthCheck);
+  dashboard.queue.enqueue({kind:'direct_publish',collectionId:'col-x-9999',account:'main',title:'队列失败测试'},async()=>{
+    throw new Error('页面未完整保留填写内容（写入 1731 字，页面保留 1001 字）');
+  });
+  await page.getByRole('link',{name:'收藏管理',exact:true}).click();
+  await page.getByRole('link',{name:'发布管理',exact:true}).click();
+  const failedTask=page.locator('#queue-list .result-card').filter({hasText:'队列失败测试'});
+  await failedTask.getByText(/抖音文案超过编辑器限制/).waitFor();
+  assert.equal(await failedTask.getByRole('button',{name:'重试任务'}).count(),0);
+  await failedTask.getByRole('button',{name:'退回待发配置'}).click();
+  await staging.getByRole('button',{name:'编辑文案',exact:true}).waitFor();
+  page.once('dialog',dialog=>dialog.accept());
+  await failedTask.getByRole('button',{name:'删除任务记录'}).click();
+  await failedTask.waitFor({state:'detached'});
+  page.once('dialog',dialog=>dialog.accept());
+  await staging.getByRole('button',{name:'删除素材'}).click();
+  await staging.getByText(/待发配置台为空/).waitFor();
+  assert.ok(!(await fetch(dashboard.url+'/api/collection').then(r=>r.json())).items.some(item=>item.id==='col-x-9999'));
+  await fetch(base+'/9999/purge',{method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},body:'{}'});
+  for(const id of ['9997','9998']){
+    const added=await fetch(base+'/import',{
+      method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},
+      body:JSON.stringify({url:`https://x.com/example/status/${id}`,text:`批量删除测试${id}`,language:'zh',
+        authorName:'测试',publishedAt:new Date().toISOString(),originals:[encoded],translated:[encoded]}),
+    });
+    assert.equal(added.status,200);
+  }
+  await page.getByRole('link',{name:'收藏管理',exact:true}).click();
+  const collectionSearch=page.locator('#col-search');
+  await collectionSearch.fill('批量删除测试');
+  await page.getByText('已选 0 / 2',{exact:true}).waitFor();
+  await page.getByLabel('全选当前筛选').check();
+  page.once('dialog',dialog=>{assert.match(dialog.message(),/选中的 2 条/);return dialog.accept();});
+  await page.getByRole('button',{name:'删除选中',exact:true}).click();
+  await page.getByText('已删除 2 条。',{exact:true}).waitFor();
+  await collectionSearch.clear();
+  for(const id of ['9997','9998']) {
+    const state=await fetch(base+'/'+id).then(r=>r.json());
+    assert.equal(state.deleted,'trashed');
+    await fetch(base+'/'+id+'/purge',{method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},body:'{}'});
+  }
   // 推送至发布管理（统一单向漏斗）
   await page.getByRole('button',{name:'推送至发布管理',exact:true}).click();
   await page.getByText(/已推送至「3\.1 发布管理」/).waitFor();
   await page.getByRole('link',{name:'发布管理',exact:true}).click();
   await page.locator('#staging-list .result-card').first().waitFor();
+  await page.locator('#staging-list').getByRole('button',{name:'一键入队发布'}).first().click();
+  await page.getByRole('dialog',{name:'核对发布任务'}).waitFor();
+  assert.equal(dashboard.queue.snapshot().items.length,0);
+  await page.getByRole('dialog').getByRole('button',{name:'关闭'}).click();
+  assert.equal(dashboard.queue.snapshot().items.length,0);
+  dashboard.queue.setPaused(true);
+  await staging.getByRole('button',{name:'一键入队发布'}).click();
+  await page.getByRole('dialog').getByRole('button',{name:'确认无误，加入发布队列'}).click();
+  await staging.getByText(/待发配置台为空/).waitFor();
+  const [queued]=dashboard.queue.snapshot().items;
+  assert.equal(queued.collectionId,'col-x-12346');
+  assert.equal(queued.status,'queued');
+  assert.equal((await collectionApi('/dispatch',{ids:['col-x-12346']})).status,400);
+  assert.equal((await collectionApi('/col-x-12346/delete',{})).status,400);
+  for(const path of ['/12346/delete','/clear']){
+    const blocked=await fetch(base+path,{
+      method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},body:'{}',
+    });
+    assert.equal(blocked.status,400);
+  }
+  assert.ok((await fetch(dashboard.url+'/api/collection').then(r=>r.json())).items
+    .some(item=>item.id==='col-x-12346' && item.stage==='dispatched'));
+  dashboard.queue.deletePaused(queued.id);
+  dashboard.queue.setPaused(false);
+  await page.getByRole('button',{name:'返回收藏管理',exact:true}).click();
+  await page.locator('#collection-results').getByText(/当前筛选下没有作品/).waitFor();
+  await statusFilter.selectOption('dispatched');
+  await page.locator('#collection-results').getByText('已入队记录',{exact:true}).waitFor();
+  await statusFilter.selectOption('all');
   // 同时验证通过草稿 API 创建本地草稿后图片被独立拷贝保存
   const draftResp=await fetch(base+'/12346/draft',{
     method:'POST',headers:{origin:dashboard.url,'content-type':'application/json'},
@@ -386,16 +548,78 @@ test('网页工作台无需 AI 即可搜索、收藏、预览提交和管理排�
   await page.getByRole('button',{name:'准备发布预览'}).click();
   await page.getByRole('heading',{name:'核对发布预览'}).waitFor();
   await page.getByRole('button',{name:'确认执行'}).click();
-  await page.locator('#workspace-modal').getByText('等待本机执行',{exact:true}).waitFor();
+  await page.locator('#workspace-modal').getByText('排期中 · 2031-12-01 12:00（北京时间）',{exact:true}).waitFor();
   await page.getByRole('button',{name:'关闭',exact:true}).click();
   await page.getByRole('link',{name:'作品与排期'}).click();
-  await page.getByRole('button',{name:'查询作品和任务'}).click();
-  await page.getByRole('button',{name:'管理排期'}).click();
-  await page.getByRole('button',{name:'预览取消排期'}).click();
+  await page.getByText(/已加载 .* 条本机任务/).waitFor();
+  const scheduledCard=page.locator('#works-results .result-card').filter({has:page.getByRole('button',{name:'取消排期',exact:true})});
+  await scheduledCard.locator('[data-outcome=scheduled]').getByText('排期中',{exact:true}).waitFor();
+  await scheduledCard.getByText('计划发布 · 2031-12-01 12:00（北京时间）',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'取消排期',exact:true}).click();
   await page.getByRole('heading',{name:'核对取消排期'}).waitFor();
   await page.getByRole('button',{name:'确认执行'}).click();
   await page.locator('#workspace-modal').getByText('已取消',{exact:true}).waitFor();
   assert.equal(releases.length,1);
+  await page.getByRole('button',{name:'关闭',exact:true}).click();
+  const localJobs=[
+    {state:'submitted',title:'只收到提交回执'},
+    {state:'unknown',title:'提交结果不明',message:'浏览器操作超时。',submissionId:'manual-review',canManuallyReview:true},
+    {state:'submitted',title:'收到成功回执但作品暂未匹配',submissionId:'success-receipt',
+      message:'平台回查暂无唯一匹配的作品。',receipt:'发布成功'},
+    {state:'published',title:'已确认发布'},
+  ];
+  await page.route('**/api/douyin/works',route=>route.fulfill({json:{account:'main',jobs:localJobs,works:null}}));
+  await page.getByRole('button',{name:'刷新本机排期'}).click();
+  const currentJobs=page.locator('#works-results');
+  await currentJobs.locator('[data-outcome=published]').getByText('发布成功',{exact:true}).waitFor();
+  await currentJobs.locator('[data-outcome=submitted]').getByText('已提交',{exact:true}).waitFor();
+  const unresolved=currentJobs.locator('.result-card').filter({hasText:'提交结果不明'});
+  await unresolved.locator('[data-outcome=unknown]').getByText('结果待核实',{exact:true}).waitFor();
+  assert.equal(await unresolved.locator('[data-outcome=published]').count(),0);
+  const receiptPending=currentJobs.locator('.result-card').filter({hasText:'收到成功回执但作品暂未匹配'});
+  await receiptPending.locator('[data-outcome=receipt_pending]').getByText('发布成功回执 · 待核实',{exact:true}).waitFor();
+  await page.getByLabel('筛选状态').selectOption('unknown');
+  assert.equal(await currentJobs.locator('.result-card').count(),1);
+  assert.equal(await receiptPending.count(),0);
+  await page.getByLabel('筛选状态').selectOption('receipt_pending');
+  assert.equal(await currentJobs.locator('.result-card').count(),1);
+  assert.equal(await unresolved.count(),0);
+  let releaseLookup;
+  const permissionToRespond=new Promise(resolve=>{releaseLookup=resolve;});
+  await page.route('**/api/douyin/job',async route=>{
+    await permissionToRespond;
+    await route.fulfill({json:{...localJobs[2],state:'published',message:null,
+      work:{id:'123',link:'https://www.douyin.com/video/123'}}});
+  });
+  await receiptPending.getByRole('button',{name:'回查状态'}).click();
+  const checking=receiptPending.getByRole('button',{name:'正在回查抖音…'});
+  await checking.waitFor();
+  assert.equal(await checking.isDisabled(),true);
+  releaseLookup();
+  await page.locator('#works-local-feedback[data-lookup=published]').getByText(/已从抖音作品列表核实发布成功/).waitFor();
+  await page.getByLabel('筛选状态').selectOption('published');
+  await receiptPending.locator('[data-outcome=published]').getByText('发布成功',{exact:true}).waitFor();
+  await receiptPending.getByRole('link',{name:'打开作品'}).waitFor();
+  await page.route('**/api/douyin/job/manual-result',route=>{
+    assert.deepEqual(route.request().postDataJSON(),{
+      submissionId:'manual-review',result:'not_published',note:'后台未找到作品',
+    });
+    return route.fulfill({json:{job:{
+      ...localJobs[1],state:'failed',message:null,canManuallyReview:false,
+      manualReview:{result:'not_published',note:'后台未找到作品',reviewedAt:Date.now()},
+    }}});
+  });
+  await page.getByLabel('筛选状态').selectOption('unknown');
+  await unresolved.getByRole('button',{name:'人工核实'}).click();
+  const manualDialog=page.getByRole('dialog',{name:'回填人工核实结果'});
+  await manualDialog.getByLabel('核实结果').selectOption('not_published');
+  await manualDialog.getByLabel('核实备注（可选）').fill('后台未找到作品');
+  await manualDialog.getByRole('button',{name:'保存人工结果'}).click();
+  await page.locator('#works-local-feedback').getByText('人工确认未发布',{exact:true}).waitFor();
+  await page.getByLabel('筛选状态').selectOption('manual');
+  await unresolved.locator('[data-outcome=manual_not_published]').waitFor();
+  await unresolved.getByText(/后台未找到作品/u).waitFor();
+
   assert.deepEqual(errors,[]);
   await xBrowser.close();
   const reopened=new XBrowser(xProfile,xOptions);

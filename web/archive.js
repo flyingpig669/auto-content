@@ -1,5 +1,5 @@
-import { chromeBridge } from './chrome-x.js';
-import { button, el, externalLink, formatTime, openModal } from './workspace-ui.js';
+import { confirmPublication, copyAccountOptions, publicationStates } from './publishing-ui.js';
+import { button, el, externalLink, formatTime, mediaThumbnail, modalActions, openModal, resultCard } from './workspace-ui.js';
 
 const base='/api/trends/archives';
 const endpoint=(id,action='')=>`${base}/${id}${action ? '/'+action : ''}`;
@@ -76,19 +76,10 @@ async function translateText(model,text) {
 }
 
 function thumbnail(id,name,alt,trashed) {
-  const link=el('a',undefined,'archive-thumb');
-  link.href=file(id,name,trashed);
-  link.target='_blank';
-  link.rel='noopener';
-  const image=el('img');
-  image.src=link.href;
-  image.alt=alt;
-  image.loading='lazy';
-  link.append(image,el('span',alt));
-  return link;
+  return mediaThumbnail(file(id,name,trashed),alt);
 }
 
-export function mountArchives({api,byId,message,action,onStatusChanged,queue:publishQueue},onDraft) {
+export function mountArchives({api,byId,message,action,onStatusChanged,queue:publishQueue,xCapture},onDraft) {
   const feedback=byId('archive-feedback');
   const list=byId('archive-results');
   const filter=byId('archive-tag-filter');
@@ -141,45 +132,14 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
     return lang || '外文';
   }
   async function backfillChineseShot(item, progress) {
-    const { item: full } = await api(endpoint(item.id));
-    if (!full) throw new Error('素材不存在或已删除。');
-    let zhText = (full.translation?.text || '').trim();
-    if (!zhText && full.text?.trim()) {
-      progress?.('正在调用翻译引擎生成简体中文…');
-      const res = await api('/api/trends/translate-text', { text: full.text, language: full.language || '' });
-      zhText = (res?.text || '').trim();
-    }
-    if (!zhText) throw new Error('未能生成中文译文，请检查翻译配置。');
-    progress?.('正在通过 Chrome 扩展注入中文并截中文图…');
-    const zhShot = await chromeBridge('capture-translated', { url: full.url, translatedText: zhText });
-    if (!zhShot?.translated?.length) throw new Error('未截取到中文图，请确认已授权 X 标签页并已重载扩展。');
-    await api(endpoint(full.id, 'translated-images'), { translated: zhShot.translated, translatedText: zhText });
+    const count = await xCapture.backfill(item.id, progress);
     await load(false);
     onStatusChanged?.();
-    return { message: `已补齐 ${zhShot.translated.length} 张中文截图与简体文案。` };
+    return { message: `已补齐 ${count} 张中文截图与简体文案。` };
   }
+
   async function captureOne(url, progress, mode='normal') {
-    if (mode === 'normal') {
-      progress?.('正在通过常用 Chrome 插件截取原帖…');
-      let capture = await chromeBridge('capture', { url });
-      const lang = (capture.language || '').toLowerCase();
-      if (!capture.translated?.length && capture.text?.trim() && !lang.startsWith('zh')) {
-        try {
-          progress?.('正在自动翻译并生成中文截图…');
-          const zh = await api('/api/trends/translate-text', { text: capture.text, language: capture.language || '' });
-          if (zh?.text && zh.provider !== 'chinese') {
-            capture = { ...capture, translatedText: zh.text };
-            const zhShot = await chromeBridge('capture-translated', { url, translatedText: zh.text }).catch(() => null);
-            if (zhShot?.translated?.length) capture = { ...capture, translated: zhShot.translated };
-          }
-        } catch { /* 保持原版截图 */ }
-      }
-      const saved = await api(base + '/import', { url, ...capture });
-      onStatusChanged?.();
-      return saved;
-    }
-    progress?.('正在通过专用 Chrome 截取原帖…');
-    const saved = await api(base + '/capture', { url });
+    const saved = await xCapture.capture(url, progress, mode);
     onStatusChanged?.();
     return saved;
   }
@@ -246,8 +206,33 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
     body.append(prompt,actions,info);
   }
 
+  function confirmArchivePublish(item, account, status) {
+    if (!account) throw new Error('请先在设置中绑定抖音账号。');
+    confirmPublication({
+      title:'核对 X 素材发布',action,closeOnSuccess:true,
+      rows:[`账号 ${account}`,item.translation?.text || item.text || item.excerpt || `@${item.author}`,
+        `素材：${predictPublishImages(item)}`,'发布方式：立即发布，按保存的发布模板和配乐设置执行。'],
+      submit:async()=>{
+        if (publishQueue) {
+          const res=await publishQueue.enqueue({kind:'archive_publish',archiveId:item.id,account});
+          const result={message:`已加入发布队列（当前活跃 ${res.queue?.counts?.active ?? 1} 项）。`};
+          message(status,result.message);
+          return result;
+        }
+        const job=await api(endpoint(item.id,'auto-publish'),{account});
+        await load(false);
+        onStatusChanged?.();
+        const result={message:[job.title,publicationStates[job.state] ?? job.state,job.musicLabel,job.message].filter(Boolean).join(' · '),
+          error:['failed','blocked','unknown'].includes(job.state)};
+        message(status,result.message,result.error);
+        return result;
+      },
+    });
+    return {message:'请核对发布任务。'};
+  }
+
   function details(item,notice='') {
-    const {dialog,body}=openModal(item.authorName || `@${item.author}`);
+    const {dialog,body}=openModal(item.authorName || `@${item.author}`,{size:'editor'});
     body.classList.add('archive-detail');
     const top=el('div',undefined,'actions');
     top.append(el('span',`@${item.author} · ${formatTime(item.publishedAt)}`,'meta'));
@@ -328,8 +313,7 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
       const accountLabel=el('label','抖音账号');
       accountLabel.htmlFor=account.id;
       const source=byId('publish-account');
-      for(const option of source.options) account.add(new Option(option.text,option.value));
-      account.value=source.value;
+      copyAccountOptions(account,source);
       const saveDraft=el('button','用原版截图创建抖音图文草稿','button secondary');
       saveDraft.type='submit';
       saveDraft.value='draft';
@@ -338,7 +322,7 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
       autoPublish.type='submit';
       autoPublish.value='auto';
       autoPublish.dataset.commit='';
-      const draftActions=el('div',undefined,'actions');
+      const draftActions=modalActions();
       draftActions.append(saveDraft,autoPublish);
       draft.append(el('p',`${formatPolicyHint(bilingualPolicy)} 本条${predictPublishImages(item)}。`,'meta'),accountLabel,account,draftActions);
       draft.addEventListener('submit',event=>{
@@ -346,17 +330,7 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
         const isAuto=event.submitter?.value==='auto';
         void action(draft,info,async()=>{
           if(!account.value) throw new Error('请先在设置中绑定抖音账号。');
-          if(isAuto) {
-            if(publishQueue) {
-              const res=await publishQueue.enqueue({kind:'archive_publish',archiveId:item.id,account:account.value});
-              const pos=res.queue?.counts?.active ?? 1;
-              return {message:`已加入发布队列（当前队列共 ${pos} 项活跃任务），可在右下角或「发布队列」实时查看进度。`};
-            }
-            message(info,'正在按双语策略组图、自动配乐并提交…');
-            const job=await api(endpoint(item.id,'auto-publish'),{account:account.value});
-            const text=[job.title,job.state,job.musicLabel,job.message].filter(Boolean).join(' · ');
-            return {message:`已自动直发：${text}`,error:['failed','blocked','unknown'].includes(job.state)};
-          }
+          if(isAuto) return confirmArchivePublish(item,account.value,info);
           const saved=await api(endpoint(item.id,'draft'),{account:account.value});
           dialog.close();
           onDraft(account.value,saved.id);
@@ -398,7 +372,7 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
     pages.replaceChildren();
     if(!cards.length) list.append(el('p',(needle || stateMode!=='all') ? '当前筛选条件下没有匹配的素材。' : showingTrash ? '回收站为空。' : '搜索 X 后，帖子截图会显示在这里。','result-summary'));
     for(const item of cards){
-      const card=el('article',undefined,'panel result-card archive-card');
+      const card=resultCard('archive-card');
       const head=el('header');
       head.append(el('strong',item.authorName || `@${item.author}`),el('span',formatTime(item.publishedAt),'meta'));
       card.append(head);
@@ -448,21 +422,8 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
         if(!isChineseArchive(item) && !(item.translated?.length)) {
           buttons.append(button('补截中文图',()=>action(buttons,status,()=>backfillChineseShot(item,text=>message(status,text))),'secondary'));
         }
-        buttons.append(button('一键发布',()=>action(buttons,status,async()=>{
-          const account=byId('publish-account')?.value;
-          if(!account) throw new Error('请先在设置中绑定抖音账号。');
-          if(publishQueue) {
-            const res=await publishQueue.enqueue({kind:'archive_publish',archiveId:item.id,account});
-            const activeCount=res.queue?.counts?.active ?? 1;
-            return {message:`已加入发布队列（队列活跃 ${activeCount} 项），请看右下角实时进度或进入「发布队列」。`};
-          }
-          message(status,'正在自动翻译、组图配乐并提交抖音…');
-          const job=await api(endpoint(item.id,'auto-publish'),{account});
-          await load(false);
-          onStatusChanged?.();
-          const text=[job.title,job.state,job.musicLabel,job.message].filter(Boolean).join(' · ');
-          return {message:text,error:['failed','blocked','unknown'].includes(job.state)};
-        }),'primary'),button('打开文件夹',()=>action(buttons,status,async()=>{
+        buttons.append(button('一键发布',()=>action(buttons,status,async()=>
+          confirmArchivePublish(item,byId('publish-account')?.value,status)),'primary'),button('打开文件夹',()=>action(buttons,status,async()=>{
           await api(endpoint(item.id,'open'),{});
           return {message:'已在 Finder 打开素材文件夹。'};
         })),button('删除素材',()=>confirmRemoval(item),'danger'));
@@ -610,24 +571,10 @@ export function mountArchives({api,byId,message,action,onStatusChanged,queue:pub
         }
         if(removedState) return;
         if(existing) display(existing);
-        else if(mode==='normal') {
-          let capture=await chromeBridge('capture',{url:post.url});
-          if(removedState) return;
-          // 若非中文帖子未从 X 页面截到中文图，自动调后端翻译并原地注入推文截出中文图
-          const lang=(capture.language || '').toLowerCase();
-          if(!capture.translated?.length && capture.text?.trim() && !lang.startsWith('zh')) {
-            try {
-              progress('正在自动翻译并生成中文截图…');
-              const zh=await api('/api/trends/translate-text',{text:capture.text,language:capture.language || ''});
-              if(zh?.text && zh.provider!=='chinese') {
-                capture={...capture,translatedText:zh.text};
-                const zhShot=await chromeBridge('capture-translated',{url:post.url,translatedText:zh.text}).catch(()=>null);
-                if(zhShot?.translated?.length) capture={...capture,translated:zhShot.translated};
-              }
-            } catch { /* 保持原版截图 */ }
-          }
-          display(await api(base+'/import',{url:post.url,...capture}));
-        } else display(await api(base+'/capture',{url:post.url}));
+        else {
+          const saved=await xCapture.capture(post.url,progress,mode,()=>!removedState);
+          if(saved) display(saved);
+        }
         if(!current) return;
         try {
           const {matched}=await api(endpoint(post.id,'matches'),{keywords,snippet:post.snippet,searchKeywords:post.searchKeywords});

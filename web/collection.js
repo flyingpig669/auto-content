@@ -1,9 +1,10 @@
-import { chromeBridge } from './chrome-x.js';
-import { button, el, externalLink, formatTime, openModal } from './workspace-ui.js';
+import { aiBodyEditLabels, aiBodyLengthNote, captionLimitWarning, showCaptionCount, collectionImageUrl as imgUrl, createAiBodyLengthFields, createTitleField, createTopicsField, truncateUtf16 } from './publishing-ui.js';
+import { button, el, externalLink, formatTime, mediaThumbnail, modalActions, openModal, resultCard, splitDouyinTopics } from './workspace-ui.js';
 
 const stageLabels = {
   collected: '收藏中（待精修）',
   staging: '已推送发布管理',
+  dispatched: '已入队记录',
   published: '已发布',
 };
 const sourceLabels = {
@@ -18,19 +19,7 @@ const imgSourceLabels = {
   upload: '上传图',
 };
 
-const imgUrl = path => `/api/collection/image?path=${encodeURIComponent(path)}`;
-const segmenter = typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter('zh', { granularity: 'grapheme' }) : null;
-function truncateUtf16(text, max = 20) {
-  if (!segmenter) return text.slice(0, max).trim();
-  let out = '';
-  for (const { segment } of segmenter.segment(text)) {
-    if (out.length + segment.length > max) break;
-    out += segment;
-  }
-  return out.trim();
-}
-
-export function mountCollection({ api, byId, message, action, onStatusChanged }, hooks = {}) {
+export function mountCollection({ api, byId, message, action, onStatusChanged, xCapture, wechat }, hooks = {}) {
   const tabs = [...document.querySelectorAll('#collection-tabs [data-col-tab]')];
   const panes = {
     items: byId('collection-items-pane'),
@@ -51,6 +40,21 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
   let counts = { total: 0, collected: 0, staging: 0, published: 0 };
   let trashItems = [];
   const selectedIds = new Set();
+  const selectVisible = byId('col-select-visible');
+  const selectionCount = byId('col-selection-count');
+  const batchStage = byId('col-batch-stage');
+  const batchDelete = byId('col-delete-selected');
+  let visibleItems = [];
+
+  function updateSelection() {
+    const selected = visibleItems.filter(item => selectedIds.has(item.id));
+    selectVisible.checked = visibleItems.length > 0 && selected.length === visibleItems.length;
+    selectVisible.indeterminate = selected.length > 0 && !selectVisible.checked;
+    selectVisible.disabled = !visibleItems.length;
+    selectionCount.textContent = `已选 ${selected.length} / ${visibleItems.length}`;
+    batchStage.disabled = !selected.some(item => item.stage === 'collected');
+    batchDelete.disabled = !selected.length;
+  }
 
   function showTab(tab) {
     activeTab = panes[tab] ? tab : 'items';
@@ -77,26 +81,14 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
   }
 
   async function backfillChineseShot(item, progress) {
-    const { item: full } = await api(`/api/trends/archives/${item.sourceId}`);
-    if (!full) throw new Error('原 X 素材不存在或已删除。');
-    let zhText = (full.translation?.text || '').trim();
-    if (!zhText && full.text?.trim()) {
-      progress?.('正在调用翻译引擎生成简体中文…');
-      const res = await api('/api/trends/translate-text', { text: full.text, language: full.language || '' });
-      zhText = (res?.text || '').trim();
-    }
-    if (!zhText) throw new Error('未能生成中文译文，请检查设置中的翻译引擎配置。');
-    progress?.('正在通过 Chrome 扩展注入中文并截取中文图…');
-    const zhShot = await chromeBridge('capture-translated', { url: full.url, translatedText: zhText });
-    if (!zhShot?.translated?.length) throw new Error('未截取到中文图，请确认已授权 X 标签页。');
-    await api(`/api/trends/archives/${full.id}/translated-images`, { translated: zhShot.translated, translatedText: zhText });
+    const count = await xCapture.backfill(item.sourceId, progress);
     await load();
     onStatusChanged?.();
-    return { message: `已补齐 ${zhShot.translated.length} 张中文图与译文。` };
+    return { message: `已补齐 ${count} 张中文图与译文。` };
   }
 
-  function openEditorModal(item) {
-    const { dialog, body } = openModal(`精修作品 · ${item.title}`);
+  function openEditorModal(item, onSaved) {
+    const { dialog, body } = openModal(`精修作品 · ${item.title}`,{size:'editor'});
     body.classList.add('archive-detail');
 
     const info = el('p', '', 'feedback');
@@ -115,45 +107,32 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
 
     const form = el('form', undefined, 'stack');
 
-    const titleHead = el('div', undefined, 'field-head');
-    const titleLabel = el('label', '作品标题（抖音图文上限 20 UTF-16 码元）');
-    titleLabel.htmlFor = 'col-edit-title';
-    const titleTools = el('div', undefined, 'field-head-tools');
-    const counter = el('span', '', 'char-counter');
-    const trimBtn = button('安全截断至 20 字', () => {
-      titleInput.value = truncateUtf16(titleInput.value.trim(), 20);
-      syncCounter();
-    }, 'quiet btn-xs');
-    titleTools.append(counter, trimBtn);
-    titleHead.append(titleLabel, titleTools);
-    const titleInput = el('input');
-    titleInput.id = 'col-edit-title';
-    titleInput.maxLength = 120;
-    titleInput.value = item.title;
-    const syncCounter = () => {
-      const len = titleInput.value.trim().length;
-      counter.textContent = `${len} / 20`;
-      counter.dataset.over = String(len > 20);
-      trimBtn.hidden = len <= 20;
-    };
-    titleInput.addEventListener('input', syncCounter);
-    syncCounter();
+    const { head:titleHead, input:titleInput, update:syncCounter } =
+      createTitleField('col-edit-title','作品标题（抖音图文上限 20 UTF-16 码元）',item.title);
 
     const bodyLabel = el('label', '作品正文文案');
     bodyLabel.htmlFor = 'col-edit-body';
+    const bodyHead = el('div', undefined, 'field-head');
+    const bodyCount = el('span', '', 'char-counter');
+    bodyCount.id = 'col-edit-body-count';
+    bodyHead.append(bodyLabel, bodyCount);
     const bodyInput = el('textarea');
     bodyInput.id = 'col-edit-body';
+    bodyInput.setAttribute('aria-describedby', bodyCount.id);
     bodyInput.rows = 6;
     bodyInput.maxLength = 20_000;
     bodyInput.value = item.body;
 
-    const topicsLabel = el('label', '发布话题（逗号或换行分隔，自动加 #）');
-    topicsLabel.htmlFor = 'col-edit-topics';
-    const topicsInput = el('input');
-    topicsInput.id = 'col-edit-topics';
-    topicsInput.maxLength = 400;
-    topicsInput.value = (item.topics ?? []).join('，');
+    const { label:topicsLabel, input:topicsInput, read:readTopics } = createTopicsField('col-edit-topics',item.topics ?? []);
 
+    function updateBodyCount() {
+      return showCaptionCount(bodyCount, bodyInput.value, splitDouyinTopics(topicsInput.value));
+    }
+    bodyInput.addEventListener('input', updateBodyCount);
+    topicsInput.addEventListener('input', updateBodyCount);
+    updateBodyCount();
+
+    const aiBodyLength = createAiBodyLengthFields('col-ai-body-length');
     const aiActions = el('div', undefined, 'actions');
     const aiPreview = el('section', undefined, 'stack');
     aiPreview.hidden = true;
@@ -165,23 +144,26 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
 
     function suggestEdits(mode) {
       void action(form, info, async () => {
+        const bodyEdit = Object.hasOwn(aiBodyEditLabels, mode) ? mode : undefined;
         const snapshot = editorialFields.map(field => ({ ...field, original: field.input.value }));
         const fields = snapshot.filter(field => mode === 'fill' ? !field.original.trim()
-          : mode === 'polish' ? field.key === 'body' : field.key !== 'body');
+          : bodyEdit ? field.key === 'body' : field.key !== 'body');
         if (!fields.length) throw new Error('标题、正文和话题都已填写。可使用 AI 润色或生成新的标题与话题。');
-        const source = bodyInput.value.trim() || (mode !== 'polish' ? item.body.trim() : '');
+        const source = bodyInput.value.trim() || (!bodyEdit ? item.body.trim() : '');
         const title = titleInput.value.trim() || item.title.trim();
-        if (!source && (mode === 'polish' || !title)) throw new Error('请先填入一些正文或标题，供 AI 参考。');
+        if (!source && (bodyEdit || !title)) throw new Error('请先填入一些正文或标题，供 AI 参考。');
         aiPreview.replaceChildren();
         aiPreview.hidden = true;
         message(info, '正在生成 AI 建议…');
         const draft = await api('/api/blogs/generate', {
           style: 'collection_edit',
           existingMarkdown: source || title,
+          bodyEdit,
+          bodyLength: fields.some(field => field.key === 'body')
+            ? aiBodyLength.read({ useDouyinLimit: mode !== 'shorten' }) : undefined,
           prompt: [
             title ? `参考标题：${title}` : '',
-            mode === 'polish' ? '润色现有正文，保持原有长度和段落顺序。'
-              : '从原稿提炼标题与话题，正文只能使用原稿中已有的信息。',
+            !bodyEdit ? '从原稿提炼标题与话题，正文只能使用原稿中已有的信息。' : '',
           ].filter(Boolean).join('\n'),
         });
         if (!dialog.open || !form.isConnected) return { message: '' };
@@ -193,40 +175,66 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
         const changes = fields.filter(field => suggestions[field.key] && suggestions[field.key] !== field.original);
         if (!changes.length) return { message: 'AI 没有建议改动。' };
         aiPreview.append(el('h3', 'AI 建议预览'));
+        const previewCount = el('p', '', 'char-counter');
+        const targetNote = el('p', aiBodyLengthNote(suggestions.body.length, draft.bodyLength), 'meta');
+        if (changes.some(field => field.key === 'body')) aiPreview.append(targetNote);
+        aiPreview.append(previewCount);
+        const previewStatus = el('p', '', 'feedback');
+        previewStatus.setAttribute('role', 'status');
         for (const field of changes) {
           const label = el('label', field.label);
           const example = el('textarea');
           example.value = suggestions[field.key];
-          example.readOnly = true;
+          example.readOnly = field.key !== 'body';
           example.rows = field.key === 'body' ? 5 : 1;
+          if (field.key === 'body') {
+            example.addEventListener('input', () => {
+              suggestions.body = example.value;
+              updatePreviewCount();
+              message(previewStatus, '');
+            });
+          }
           label.append(example);
           aiPreview.append(label);
         }
+        function updatePreviewCount() {
+          const body = changes.some(field => field.key === 'body') ? suggestions.body : bodyInput.value;
+          const topics = changes.some(field => field.key === 'topics') ? suggestions.topics : topicsInput.value;
+          return showCaptionCount(previewCount, body, splitDouyinTopics(topics));
+        }
+        updatePreviewCount();
         const controls = el('div', undefined, 'actions');
         const closePreview = () => { aiPreview.hidden = true; aiPreview.replaceChildren(); };
-        controls.append(button('应用 AI 建议', () => {
+        controls.append(button('接受 AI 建议', () => {
           if (snapshot.some(field => field.input.value !== field.original)) {
             closePreview();
             message(info, '文案已经变更。请基于当前版本重新生成 AI 建议。', true);
             return;
           }
+          const warning = captionLimitWarning(updatePreviewCount());
+          if (warning) {
+            message(previewStatus, warning, true);
+            return;
+          }
           for (const field of changes) field.input.value = suggestions[field.key];
           syncCounter();
+          updateBodyCount();
           closePreview();
           message(info, '已应用 AI 建议。请核对后保存。');
         }, 'primary'), button('保留当前内容', () => {
           closePreview();
           message(info, '');
         }));
-        aiPreview.append(controls);
+        aiPreview.append(previewStatus, controls);
         aiPreview.hidden = false;
+        aiPreview.scrollIntoView({ block:'nearest' });
         return { message: '请预览 AI 建议并选择是否应用。' };
       });
     }
 
     aiActions.append(
       button('AI 填充空白字段', () => suggestEdits('fill'), 'secondary'),
-      button('AI 润色正文', () => suggestEdits('polish'), 'secondary'),
+      ...Object.entries(aiBodyEditLabels).map(([mode, label]) => button(`AI ${label}正文`, () => suggestEdits(mode), 'secondary')),
       button('AI 生成标题与话题', () => suggestEdits('metadata'), 'secondary'),
     );
 
@@ -310,12 +318,12 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     const savePayload = () => ({
       title: titleInput.value.trim(),
       body: bodyInput.value,
-      topics: topicsInput.value.split(/[,，\n]+/u).map(s => s.trim().replace(/^#/u, '')).filter(Boolean),
+      topics: readTopics(),
       tags: tagsInput.value.split(/[,，\n]+/u).map(s => s.trim()).filter(Boolean),
       images: draftImages,
     });
 
-    const footerActions = el('div', undefined, 'actions');
+    const footerActions = modalActions();
     const saveOnly = el('button', '保存文案与图片顺序', 'button secondary');
     saveOnly.type = 'submit';
     saveOnly.value = 'save';
@@ -326,7 +334,7 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     saveAndStage.dataset.commit = '';
     footerActions.append(saveOnly, saveAndStage);
 
-    form.append(titleHead, titleInput, bodyLabel, bodyInput, topicsLabel, topicsInput, aiActions, aiPreview, tagsLabel, tagsInput, imgHeader, sorter, footerActions);
+    form.append(titleHead, titleInput, bodyHead, bodyInput, topicsLabel, topicsInput, aiBodyLength.fields, aiActions, aiPreview, tagsLabel, tagsInput, imgHeader, sorter, footerActions);
     form.addEventListener('submit', event => {
       event.preventDefault();
       const pushToStaging = event.submitter?.value === 'stage';
@@ -339,6 +347,7 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
           await api(`/api/collection/${encodeURIComponent(item.id)}/stage`, { stage: 'staging' });
         }
         await load();
+        await onSaved?.();
         onStatusChanged?.();
         if (pushToStaging) {
           dialog.close();
@@ -356,7 +365,7 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     if (!results) return;
     const needle = (searchInput?.value || '').trim().toLowerCase();
     const src = sourceFilter?.value || 'all';
-    const stg = stageFilter?.value || 'all';
+    const stg = stageFilter?.value || 'collected';
     const filtered = items.filter(item => {
       if (src !== 'all' && item.sourceType !== src) return false;
       if (stg !== 'all' && item.stage !== stg) return false;
@@ -367,10 +376,14 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
       }
       return true;
     });
+    visibleItems = filtered;
+    const selectable = new Set(filtered.map(item => item.id));
+    for (const id of selectedIds) if (!selectable.has(id)) selectedIds.delete(id);
+    updateSelection();
 
     if (summaryBadge) {
       summaryBadge.dataset.state = counts.total ? 'ready' : 'idle';
-      summaryBadge.textContent = `共 ${counts.total} 条 · 待精修 ${counts.collected} · 已推送发布 ${counts.staging} · 已发 ${counts.published}`;
+      summaryBadge.textContent = `共 ${counts.total} 条 · 待精修 ${counts.collected} · 待发布 ${counts.staging} · 已入队 ${counts.dispatched ?? 0} · 已发 ${counts.published}`;
     }
 
     results.replaceChildren();
@@ -380,8 +393,10 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     }
 
     for (const item of filtered) {
-      const card = el('article', undefined, 'panel result-card archive-card');
+      const card = resultCard('archive-card collection-card');
       const head = el('header');
+      const title = el('strong', item.title, 'collection-card-title');
+      title.title = item.title;
       const checkLabel = el('label', undefined, 'col-check-label');
       const checkbox = el('input');
       checkbox.type = 'checkbox';
@@ -389,9 +404,10 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) selectedIds.add(item.id);
         else selectedIds.delete(item.id);
+        updateSelection();
       });
-      checkLabel.append(checkbox, el('strong', item.title));
-      head.append(checkLabel, el('span', formatTime(new Date(item.updatedAt).toISOString()), 'meta'));
+      checkLabel.append(checkbox, title);
+      head.append(checkLabel, el('span', formatTime(item.updatedAt), 'meta'));
 
       const badges = el('div', undefined, 'badge-row');
       const srcBadge = el('span', sourceLabels[item.sourceType] ?? item.sourceType, 'tag-badge');
@@ -408,47 +424,29 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
         badges.append(warn);
       }
 
-      card.append(head, badges);
-      if (item.body) card.append(el('p', item.body.slice(0, 140), 'archive-excerpt'));
-      if (item.topics?.length) card.append(el('p', item.topics.map(t => `#${t}`).join(' '), 'meta'));
+      card.append(head, badges, el('p', item.body?.slice(0, 140) ?? '', 'archive-excerpt'),
+        el('p', (item.topics ?? []).map(t => `#${t}`).join(' '), 'meta collection-card-topics'));
 
       // 展示已启用图片缩略图条（按实际发布顺序）
       const enabledImgs = item.images.filter(i => i.enabled);
-      if (enabledImgs.length) {
-        const strip = el('div', undefined, 'archive-strip');
-        for (const [idx, img] of enabledImgs.slice(0, 3).entries()) {
-          const link = el('a', undefined, 'archive-thumb');
-          link.href = imgUrl(img.path);
-          link.target = '_blank';
-          link.rel = 'noopener';
-          const image = el('img');
-          image.src = link.href;
-          image.alt = `${item.title} 图 ${idx + 1}`;
-          image.loading = 'lazy';
-          link.append(image, el('span', `${idx === 0 ? '封面' : `图 ${idx + 1}`} · ${imgSourceLabels[img.source] ?? ''}`));
-          strip.append(link);
-        }
-        card.append(strip);
+      const strip = el('div', undefined, 'archive-strip');
+      for (const [idx, img] of enabledImgs.slice(0, 3).entries()) {
+        strip.append(mediaThumbnail(imgUrl(img.path), `${idx === 0 ? '封面' : `图 ${idx + 1}`} · ${imgSourceLabels[img.source] ?? ''}`,
+          `${item.title} 图 ${idx + 1}`));
       }
+      card.append(strip);
 
       const actions = el('div', undefined, 'actions');
       const cardFeedback = el('p', '', 'feedback');
       cardFeedback.setAttribute('role', 'status');
 
       actions.append(button('编辑文案与图片顺序', () => openEditorModal(item), 'secondary'));
+      actions.append(button('发微信公众号', () => void wechat.open({ type: 'collection', id: item.id }), 'secondary'));
       if (needsChineseShot(item)) {
         actions.append(button('补截中文图', () => action(actions, cardFeedback, () => backfillChineseShot(item, txt => message(cardFeedback, txt))), 'secondary'));
       }
       if (item.stage === 'staging') {
-        actions.append(
-          button('前往发布管理', () => hooks.onOpenPublish?.(), 'primary'),
-          button('移回收藏', () => action(actions, feedback, async () => {
-            await api(`/api/collection/${encodeURIComponent(item.id)}/stage`, { stage: 'collected' });
-            await load();
-            onStatusChanged?.();
-            return { message: '已移回待精修收藏。' };
-          }), 'quiet'),
-        );
+        actions.append(button('前往发布管理', () => hooks.onOpenPublish?.(), 'primary'));
       } else {
         actions.append(button('推送至发布管理', () => action(actions, feedback, async () => {
           await api(`/api/collection/${encodeURIComponent(item.id)}/stage`, { stage: 'staging' });
@@ -494,7 +492,7 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
         return;
       }
       for (const item of trashItems) {
-        const card = el('article', undefined, 'panel result-card archive-card');
+        const card = resultCard('archive-card');
         const head = el('header');
         head.append(el('strong', item.authorName || `@${item.author}`), el('span', formatTime(item.publishedAt), 'meta'));
         card.append(head);
@@ -530,8 +528,14 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
   stageFilter?.addEventListener('change', renderItems);
   byId('col-open-publish')?.addEventListener('click', () => hooks.onOpenPublish?.());
 
-  byId('col-batch-stage')?.addEventListener('click', () => action(byId('collection-tools'), feedback, async () => {
-    const ids = [...selectedIds].filter(id => items.some(i => i.id === id));
+  selectVisible.addEventListener('change', () => {
+    selectedIds.clear();
+    if (selectVisible.checked) for (const item of visibleItems) selectedIds.add(item.id);
+    renderItems();
+  });
+
+  batchStage.addEventListener('click', () => action(byId('collection-tools'), feedback, async () => {
+    const ids = visibleItems.filter(item => selectedIds.has(item.id) && item.stage === 'collected').map(item => item.id);
     if (!ids.length) throw new Error('请先勾选至少一条要推送的作品。');
     for (const id of ids) {
       await api(`/api/collection/${encodeURIComponent(id)}/stage`, { stage: 'staging' });
@@ -541,7 +545,33 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     onStatusChanged?.();
     hooks.onOpenPublish?.();
     return { message: `已将 ${ids.length} 条作品推送至「3.1 发布管理」。` };
-  }));
+  }).finally(updateSelection));
+
+  batchDelete.addEventListener('click', () => {
+    const selected = visibleItems.filter(item => selectedIds.has(item.id));
+    if (!selected.length) return;
+    const impact = [
+      selected.some(item => item.sourceType === 'x_archive') && 'X 素材将移入回收站。',
+      selected.some(item => item.sourceType === 'blog') && '对应的原创 Blog 也会删除。',
+    ].filter(Boolean).join('');
+    if (!window.confirm(`删除当前筛选中选中的 ${selected.length} 条作品？${impact}`)) return;
+    void action(byId('collection-tools'), feedback, async () => {
+      let removed = 0;
+      const failed = [];
+      try {
+        for (let i = 0; i < selected.length; i += 100) {
+          const result = await api('/api/collection/batch-delete', { ids: selected.slice(i, i + 100).map(item => item.id) });
+          removed += result.removed.length;
+          for (const id of result.removed) selectedIds.delete(id);
+          failed.push(...result.failed);
+        }
+      } finally {
+        await load();
+        onStatusChanged?.();
+      }
+      return { message: `已删除 ${removed} 条。${failed.map(item => `「${item.title}」${item.error}`).join(' ')}`, error: Boolean(failed.length) };
+    }).finally(updateSelection);
+  });
 
   byId('col-translate-all')?.addEventListener('click', () => action(byId('collection-tools'), feedback, async () => {
     message(feedback, '正在批量翻译未译 X 外文素材…');
@@ -570,5 +600,11 @@ export function mountCollection({ api, byId, message, action, onStatusChanged },
     });
   });
 
-  return { load, showTab };
+  async function edit(id, onSaved) {
+    const data = await api('/api/collection');
+    const item = data.items.find(item => item.id === id);
+    if (!item) throw new Error('找不到这条素材。');
+    openEditorModal(item, onSaved);
+  }
+  return { load, showTab, edit };
 }

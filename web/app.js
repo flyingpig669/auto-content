@@ -1,4 +1,5 @@
 import { mountWorkspace } from './workspace.js';
+import { action, message } from './workspace-ui.js';
 
 const byId = id => document.getElementById(id);
 const providerForms = [...document.querySelectorAll('[data-provider]')];
@@ -11,25 +12,6 @@ async function api(path, data) {
   const result = await response.json().catch(() => null);
   if (!response.ok || !result) throw new Error(result?.error ?? '无法连接本机服务。');
   return result;
-}
-
-function message(node, text, error = false) {
-  node.textContent = text;
-  node.dataset.error = String(error);
-}
-
-async function action(root, feedback, work) {
-  const buttons = [...root.querySelectorAll('button')];
-  buttons.forEach(button => {button.disabled = true;});
-  message(feedback, '正在处理…');
-  try {
-    const result = await work();
-    message(feedback, result.message, result.error);
-  } catch (error) {
-    message(feedback, error.message, true);
-  } finally {
-    buttons.forEach(button => {button.disabled = false;});
-  }
 }
 
 function renderAccounts(accounts) {
