@@ -80,6 +80,10 @@ test('评论工作台默认先确认，可切换直接发送，遇到验证码�
   await page.getByRole('button', { name: '读取作品' }).click();
   const picker = page.getByLabel('作品', { exact: true });
   const search = page.getByLabel('搜索作品标题');
+  await search.fill('不存在的作品');
+  await page.getByRole('button', { name: '抽取并生成预览' }).click();
+  await page.getByText('请先选择搜到的作品，或清空搜索以使用最近发布的 5 个视频。').waitFor();
+  assert.equal(defaultLookups,0);
   await search.fill('ＣＨＲＯＭＥ ai');
   await page.getByText('匹配 1 个作品').waitFor();
   assert.equal(await picker.locator('option').count(), 2);

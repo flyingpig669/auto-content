@@ -178,6 +178,7 @@ export function mountComments({ api, byId, action, message, queue }) {
   form.addEventListener('submit', event => {
     event.preventDefault();
     void action(form, feedback, async () => {
+      if (workSearch.value.trim() && !work.value) throw new Error('请先选择搜到的作品，或清空搜索以使用最近发布的 5 个视频。');
       clearPreview();
       const stage = generation;
       const data = await api(`${prefix}/start`, {
