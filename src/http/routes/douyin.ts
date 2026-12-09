@@ -108,6 +108,15 @@ export function registerDouyinRoutes(
     ctx.json(200, await agent.douyin_job(await ctx.body(tools.douyin_job.schema)));
   });
 
+  app.post('/api/douyin/jobs/delete', async ctx => {
+    const { account, submissionIds } = await ctx.body(z.strictObject({
+      account: accountName,
+      submissionIds: z.array(z.uuid()).min(1).max(100),
+    }));
+    if (!agent.douyin_hide_job_records) throw new UserAction('本机任务记录删除不可用。');
+    ctx.json(200, await agent.douyin_hide_job_records(account, submissionIds));
+  });
+
   app.post('/api/douyin/schedule-change', async ctx => {
     ctx.json(200, await agent.douyin_schedule_change(await ctx.body(tools.douyin_schedule_change.schema)));
   });

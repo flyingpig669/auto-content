@@ -5,6 +5,9 @@ import type { Account, AutomationRule, AutomationRun, Content, Draft, Evidence, 
 import { automationRuleSchema, UserAction } from './model.js';
 
 type Row = Record<string, unknown>;
+export const hideableJobStates: ReadonlySet<State> = new Set([
+  'submitted', 'reviewing', 'published', 'failed', 'blocked', 'missed', 'unknown', 'cancelled', 'updated',
+]);
 function readDraft(row: Row): Draft {
   return { id: String(row.id), account: String(row.account), version: Number(row.version),
     content: JSON.parse(String(row.content)) as Content, updatedAt: Number(row.updated_at) };
@@ -47,6 +50,9 @@ export class Store {
         revision INTEGER NOT NULL DEFAULT 1, error TEXT, evidence TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state, due_at);
+      CREATE TABLE IF NOT EXISTS hidden_job_records (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS automation_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         rule TEXT NOT NULL,
@@ -147,7 +153,18 @@ export class Store {
   }
   jobs(account: string) {
     return this.db.prepare(`SELECT * FROM jobs WHERE account=? AND submission_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM hidden_job_records WHERE job_id=jobs.id)
       ORDER BY updated_at DESC LIMIT 100`).all(account).map(readJob);
+  }
+  hideJobRecords(account: string, submissionIds: string[]) {
+    const ids = [...new Set(submissionIds)];
+    const result = this.db.prepare(`INSERT OR IGNORE INTO hidden_job_records (job_id)
+      SELECT id FROM jobs WHERE account=?
+      AND state IN (SELECT value FROM json_each(?))
+      AND submission_id IN (SELECT value FROM json_each(?))`)
+      .run(account, JSON.stringify([...hideableJobStates]), JSON.stringify(ids));
+    const removed = Number(result.changes);
+    return { removed, skipped: ids.length - removed };
   }
   confirm(job: Job) {
     this.db.prepare(`UPDATE jobs SET state='confirmed',submission_id=?,updated_at=? WHERE id=? AND state='preview'`)

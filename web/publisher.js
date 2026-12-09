@@ -4,6 +4,8 @@ const visibility = {platform_default:'页面默认',public:'公开',friends:'好
 const modes = {now:'立即发布',native:'抖音排期',local:'本机排期'};
 const states = {preview:'待预览',confirmed:'已确认',queued:'等待本机执行',running:'正在提交',submitted:'已提交',scheduled:'抖音已排期',
   reviewing:'审核中',published:'已发布',failed:'失败',blocked:'需要处理',missed:'错过排期',unknown:'结果待核实',cancelled:'已取消',updated:'已改期'};
+import { localRecordDeleteAction } from './work-records.js';
+
 const labels = {article:'长文章',gallery:'多图图文',video:'视频'};
 const douyinHosts=['www.douyin.com','douyin.com','creator.douyin.com'];
 const formatDate = raw => raw ? `${raw.slice(0,16)}+08:00` : undefined;
@@ -653,6 +655,11 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
 
     const jobsSec=el('section',undefined,'works-section');
     jobsSec.append(el('h2',`发布与排期任务（${filteredJobs.length}）`));
+    const deletion=localRecordDeleteAction({
+      account:accountName, jobs:filteredJobs, api, action, status:byId('works-feedback'),
+      reload:()=>worksAccount.value===accountName ? loadWorks() : undefined,
+    });
+    if(deletion) jobsSec.append(deletion);
     for(const job of filteredJobs) jobsSec.append(renderJob(job,accountName));
     if(!filteredJobs.length) jobsSec.append(el('p','当前筛选下没有本机任务。','result-summary'));
     worksList.append(worksSec,jobsSec);

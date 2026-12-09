@@ -6,7 +6,7 @@ import { beijing, LATE_MS, UserAction, VerificationRequired } from './model.js';
 import type { Content, Input, Job, Publish, ScheduleChange, Work } from './model.js';
 import type { PublishCheckpoint } from './queue.js';
 import type { PublishDiagnosis } from './publish-diagnosis.js';
-import { Store } from './store.js';
+import { hideableJobStates, Store } from './store.js';
 
 const previewLifetime = 30 * 60_000;
 const commentWorksLifetime = 10 * 60_000;
@@ -458,6 +458,13 @@ ${advice}` });
     });
   }
 
+  douyin_hide_job_records(account: string, submissionIds: string[]) {
+    return this.serial(account, () => {
+      this.identity(account);
+      return this.store.hideJobRecords(account, submissionIds);
+    });
+  }
+
   private async findWork(account: string, identity: string, id: string, kind?: Publish['draft']['content']['kind']) {
     for (let page = 1; page <= 3; page++) {
       const works = await this.browser.works(account, identity, page, kind);
@@ -527,6 +534,7 @@ function publicJob(job: Job) {
   return {
     submissionId: job.submissionId, previewId: job.id, account: job.account, handle: job.operation.identity,
     state: job.state, title: job.operation.type === 'publish' ? job.operation.draft.content.title : job.operation.previous.title,
+    deletable: Boolean(job.submissionId) && hideableJobStates.has(job.state),
     mode: job.operation.type === 'publish' ? job.operation.mode : job.operation.request.target.type,
     draftId: job.operation.type === 'publish' ? job.operation.draft.id : null,
     musicLabel: job.operation.type === 'publish' ? (job.operation.musicLabel ?? null) : null,
