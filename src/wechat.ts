@@ -18,6 +18,7 @@ const receiptSchema = z.object({
   publicationStatus: z.number().optional(),
   workUrl: z.string().optional(),
   pending: z.enum(['draft', 'publish']).optional(),
+  manualReview:z.object({ result:z.enum(['published','not_published']), note:z.string().optional(), reviewedAt:z.number() }).optional(),
   fingerprint: z.string().optional(),
   remoteHash: z.string().optional(),
   sourceVersion: z.string().optional(),
@@ -185,6 +186,7 @@ export class WechatPublisher {
     const receipt = this.receipt(key);
     return {
       problem: receipt.pending ? pendingMessage(receipt.pending) : undefined,
+      canReviewPublication:receipt.pending === 'publish', manualReview:receipt.manualReview,
       draftSaved: Boolean(receipt.mediaId),
       draftId: receipt.browserDraftId,
       canRecheckDraft: receipt.publicationStatus !== 0 && receipt.pending !== 'publish' &&
@@ -251,6 +253,8 @@ export class WechatPublisher {
     return {
       draftSaved: Boolean(receipt.mediaId),
       publishId: receipt.publishId,
+      canReviewPublication:receipt.pending === 'publish', manualReview:receipt.manualReview,
+      published:receipt.publicationStatus === 0,
       publicationStatus: receipt.publicationStatus,
       workUrl: receipt.workUrl,
       problem: receipt.pending ? pendingMessage(receipt.pending) : undefined,
@@ -400,12 +404,34 @@ export class WechatPublisher {
     return mode === 'draft' ? this.writeDraft(prepared, ctx) : this.publish(prepared, ctx);
   }
 
+  recordManualPublication(prepared: WechatPrepared | WechatBrowserPrepared, review: {
+    result:'published' | 'not_published'; note?:string; workUrl?:string;
+  }) {
+    const receipt = this.receipt(prepared.key);
+    if (receipt.pending !== 'publish' || receipt.fingerprint !== prepared.fingerprint) {
+      throw new UserAction('发表待核实记录已变化，请重新打开原稿核对。');
+    }
+    const url = review.workUrl ? URL.parse(review.workUrl) : null;
+    if (review.workUrl && (review.result !== 'published' || !url || url.origin !== 'https://mp.weixin.qq.com' ||
+        url.username || url.password || !/^\/s(?:\/|$)/u.test(url.pathname))) {
+      throw new UserAction('请输入微信公众号文章的完整链接。');
+    }
+    this.save(prepared.key, {
+      ...receipt, pending:undefined,
+      publicationStatus:review.result === 'published' ? 0 : undefined,
+      workUrl:review.result === 'published' ? url?.href : undefined,
+      publishId:review.result === 'published' ? receipt.publishId : undefined,
+      manualReview:{result:review.result,note:review.note,reviewedAt:Date.now()},
+    });
+  }
+
   async refresh(publishId: string): Promise<QueueTaskResult> {
     const account = this.account();
     const entry = Object.entries(this.state.receipts).find(([, receipt]) =>
       receipt.appId === account.appId && receipt.publishId === publishId);
     if (!entry) throw new UserAction('找不到这条微信公众号发表记录。');
     const [key, receipt] = entry;
+    if (receipt.manualReview?.result === 'published') return { workUrl:receipt.workUrl,message:'人工确认微信公众号已发表。' };
     if (receipt.workUrl) return { workUrl: receipt.workUrl, message: '微信公众号已发表。' };
     const data = await this.api.invoke(account, '/cgi-bin/freepublish/get', { publish_id: publishId });
     const status = data.publish_status;
@@ -413,7 +439,7 @@ export class WechatPublisher {
     const result = z.object({ item: z.array(z.object({ article_url: z.string() })) }).safeParse(data.article_detail);
     const url = result.success ? result.data.item[0]?.article_url : undefined;
     const workUrl = status === 0 && url && URL.parse(url)?.origin === 'https://mp.weixin.qq.com' ? url : undefined;
-    this.save(key, { ...receipt, publicationStatus: status, workUrl });
+    this.save(key, { ...receipt, publicationStatus: status, workUrl, pending:status === 0 ? undefined : receipt.pending });
     if (status === 0) return { workUrl, message: '微信公众号已发表。' };
     if (status === 1) return { message: '微信公众号正在处理发表，请稍后回查。' };
     return { failed: true, requiresReview: true, message: `微信发表未成功（状态 ${status}），请到公众号后台核对。` };

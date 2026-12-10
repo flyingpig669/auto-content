@@ -1,4 +1,4 @@
-import { douyinHosts, manualReviewButton, manualReviewDetails, publicationDisplayState, publicationLookupResult, publicationScheduleTime, publicationStatusBadge, publicationStates } from './publishing-ui.js';
+import { createPublicationBatch, douyinHosts, isPublicationPending, manualReviewButton, manualReviewDetails, publicationDisplayState, publicationLookupResult, publicationScheduleTime, publicationStatusBadge, publicationStates } from './publishing-ui.js';
 import { button, el, externalLink, formatTime, resultCard } from './workspace-ui.js';
 import { publicationControls } from './wechat.js';
 
@@ -51,6 +51,29 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }, { on
   let pollTimer = null;
   let lastActiveCount = 0;
   let dismissedTaskId = null;
+
+  const lookupResults = new Map();
+  const individualLookups = new Set();
+  const batch = createPublicationBatch({
+    api, action, message, onChange:renderList,
+    onResults({ results, queue }) {
+      for (const { submissionId, job, error } of results) {
+        lookupResults.set(submissionId, publicationLookupResult(job ?? { refreshError:error }));
+      }
+      applySnapshot(queue);
+      onStatusChanged?.();
+    },
+  });
+  list.before(batch.toolbar);
+
+  function isDouyinPublish(item) {
+    return ['direct_publish', 'archive_publish', 'automation_run'].includes(item.kind);
+  }
+
+  function canSelectForLookup(item) {
+    return Boolean(isDouyinPublish(item) && item.submissionId && isPublicationPending(item.publication) &&
+      !['queued', 'running'].includes(item.status) && !individualLookups.has(item.submissionId));
+  }
 
   byId('queue-dock-open')?.addEventListener('click', () => {
     location.hash = 'publish-queue';
@@ -144,6 +167,7 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }, { on
   function renderList() {
     if (!list) return;
     list.replaceChildren();
+    batch.sync(snapshot.items.filter(canSelectForLookup).map(item => item.submissionId));
     if (!snapshot.items.length) {
       list.append(el('p', '当前队列为空。在「1.1 原创 Blog」点「一键发布」或在上方待发配置台推送入队后，任务会立即出现在这里并实时更新进度。', 'result-summary'));
       return;
@@ -228,14 +252,33 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }, { on
         const link = externalLink('查看抖音作品', item.workUrl, douyinHosts);
         if (link) actions.append(link);
       }
-      const isDouyin = ['direct_publish', 'archive_publish', 'automation_run'].includes(item.kind);
+      const isDouyin = isDouyinPublish(item);
+      if (canSelectForLookup(item)) actions.append(batch.checkbox(item.submissionId, item.title));
       if (isDouyin && item.submissionId && !item.publication?.manualReview && (item.status === 'completed' || item.requiresReview)) {
-        actions.append(button('回查发布状态', () => action(actions, feedback, async () => {
-          const job = await api('/api/douyin/job', { submissionId: item.submissionId, refresh: true });
-          const result = publicationLookupResult(job);
-          if (!job.refreshError) await refresh();
-          return result;
-        }), 'secondary'));
+        const id = item.submissionId;
+        const checking = batch.isPending(id) || individualLookups.has(id);
+        const check = button(checking ? '正在回查抖音…' : '回查发布状态', async () => {
+          if (batch.isPending(id) || individualLookups.has(id)) return;
+          individualLookups.add(id);
+          renderList();
+          try {
+            const job = await api('/api/douyin/job', { submissionId:id, refresh:true });
+            lookupResults.set(id, publicationLookupResult(job));
+            if (!job.refreshError) await refresh();
+          } catch (error) {
+            lookupResults.set(id, publicationLookupResult({ refreshError:error.message }));
+          } finally {
+            individualLookups.delete(id);
+            renderList();
+          }
+        }, 'secondary');
+        check.disabled = checking;
+        actions.append(check);
+      }
+      const lookup = lookupResults.get(item.submissionId);
+      if (lookup && !item.publication?.manualReview) {
+        rowFeedback.dataset.lookup = lookup.state;
+        message(rowFeedback, lookup.message, lookup.error);
       }
       if (isDouyin && item.submissionId && item.publication?.canManuallyReview) {
         actions.append(manualReviewButton({
@@ -378,7 +421,8 @@ export function mountQueue({ api, byId, message, action, onStatusChanged }, { on
     const res = await api('/api/queue/clear', {});
     applySnapshot(res.queue);
     const retained = res.queue.items.filter(item => item.requiresReview).length;
-    return { message: `已清理 ${res.removed} 条已结束任务。${retained ? `保留 ${retained} 条待核实记录。` : ''}` };
+    const scheduled = res.queue.items.filter(item => item.collectionId && ['queued','scheduled','reviewing','submitted'].includes(item.publication?.state) && !item.requiresReview).length;
+    return { message: `已清理 ${res.removed} 条已结束任务。${retained ? `保留 ${retained} 条待核实记录。` : ''}${scheduled ? `保留 ${scheduled} 条仍在排期或等待发布结果的记录。` : ''}` };
   }));
 
   void refresh();

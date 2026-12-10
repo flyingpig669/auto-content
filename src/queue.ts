@@ -41,17 +41,21 @@ function failureAction(error?: string) {
 }
 
 const savedCollectionTask = z.object({
-  id: z.uuid(), collectionId: z.string().min(1), title: z.string(), account: z.string(),
+  id: z.uuid(), collectionId: z.string().min(1).optional(), title: z.string(), account: z.string(),
   createdAt: z.number(), finishedAt: z.number().nullable(), startedAt: z.number().nullable(),
   attempts: z.number(), maxAttempts: z.number(), error: z.string().optional(), returnedToStaging: z.boolean().optional(),
   retryTaskId: z.uuid().optional(),
   imageSummary: z.string().optional(),
   archiveId: z.string().optional(),
-  status: z.enum(['failed', 'completed']).default('failed'),
+  status: z.enum(['failed', 'completed', 'cancelled', 'queued', 'running']).default('failed'),
+  kind: z.enum(['archive_publish','direct_publish','automation_run','wechat_draft','wechat_publish',
+    'wechat_browser_draft','wechat_browser_publish','douyin_comment_reply']).default('direct_publish'),
   submissionId: z.string().optional(),
   publication: publicationOutcomeSchema.optional(),
   requiresReview: z.boolean().optional(),
   workUrl: z.string().optional(),
+  reviewKey:z.string().optional(),
+  message:z.string().optional(),
 });
 
 export type QueueTaskResult = {
@@ -63,6 +67,7 @@ export type QueueTaskResult = {
   message?: string;
   failed?: boolean;
   requiresReview?: boolean;
+  reviewKey?: string;
   publication?: PublicationOutcome;
 };
 
@@ -92,6 +97,7 @@ export type QueueTask = {
   verificationMessage?: string;
   verificationAccount?: string;
   requiresReview?: boolean;
+  reviewKey?: string;
   publication?: PublicationOutcome;
   failureAction?: ReturnType<typeof failureAction>;
   restored?: boolean;
@@ -99,7 +105,9 @@ export type QueueTask = {
   retryTaskId?: string;
 };
 
-export type PublishCheckpoint = (verificationMessage?: string, account?: string) => Promise<void>;
+export type PublishCheckpoint = ((verificationMessage?: string, account?: string) => Promise<void>) & {
+  recordSubmission?: (submissionId: string) => void;
+};
 
 export type QueueContext = {
   checkpoint: PublishCheckpoint;
@@ -116,8 +124,13 @@ function needsReview(task: QueueTask) {
     (task.publication?.state === 'submitted' && (task.publication.message || task.publication.receipt === '发布成功')));
 }
 
+function tracksPublication(task: QueueTask) {
+  return Boolean(task.collectionId && task.publication &&
+    ['queued', 'scheduled', 'reviewing', 'submitted'].includes(task.publication.state));
+}
+
 function holdsSource(task: QueueTask) {
-  return task.status === 'queued' || task.status === 'running' || needsReview(task);
+  return task.status === 'queued' || task.status === 'running' || needsReview(task) || tracksPublication(task);
 }
 
 export class PublishQueue {
@@ -137,11 +150,21 @@ export class PublishQueue {
     this.config = this.loadConfig(options);
     if (this.failuresFile && existsSync(this.failuresFile)) {
       try {
-        const parsed = z.array(savedCollectionTask).max(this.maxHistory).parse(JSON.parse(readFileSync(this.failuresFile, 'utf8')));
+        const parsed = z.array(savedCollectionTask).parse(JSON.parse(readFileSync(this.failuresFile, 'utf8')));
         for (const row of parsed) {
+          const interrupted = ['queued','running'].includes(row.status);
+          const needsLookup = row.status === 'running' && Boolean(row.submissionId);
+          const error = interrupted
+            ? row.status === 'queued' ? '服务重启前尚未执行。收藏作品可退回待发，其他任务请从原入口重新发起。'
+              : '服务重启时任务正在执行。请核对原任务或平台记录，再决定后续操作。'
+            : row.error;
+          const publication = needsLookup ? {state:'unknown' as const,mode:'now',scheduledAtBeijing:null,message:error ?? null} : row.publication;
           this.entries.push({
             task: {
-              ...row, kind: 'direct_publish', stage: row.publication?.manualReview ? '已回填人工结果' : row.requiresReview ? '待人工核对' : '执行失败',
+              ...row, status:interrupted ? 'failed' : row.status, publication, error,
+              requiresReview:needsLookup || row.requiresReview,
+              stage: interrupted ? '服务重启 · 任务中断' : row.publication?.manualReview ? '已回填人工结果' : row.requiresReview ? '待人工核对'
+                : row.status === 'completed' ? '等待发布结果' : '执行失败',
               progress: 100,
               restored: true, failureAction: row.requiresReview ? undefined : failureAction(row.error),
             },
@@ -154,20 +177,23 @@ export class PublishQueue {
     }
   }
 
-  private saveCollectionHistory() {
+  private saveCollectionHistory(required = false) {
     if (!this.failuresFile) return;
     const failures = this.entries.flatMap(({ task }) => {
-      if (!task.collectionId || (task.status !== 'failed' &&
-          !(task.status === 'completed' && (needsReview(task) || task.publication?.manualReview)))) return [];
+      const active = task.status === 'queued' || task.status === 'running';
+      if (!active && !(task.restored && ['failed','cancelled'].includes(task.status)) && !needsReview(task) && (!task.collectionId ||
+          (task.status !== 'failed' && task.publication?.state !== 'cancelled' &&
+           !(task.status === 'completed' && (tracksPublication(task) || task.publication?.manualReview))))) return [];
       const parsed = savedCollectionTask.safeParse({ ...task, requiresReview: needsReview(task) });
       return parsed.success ? [parsed.data] : [];
-    }).slice(0, this.maxHistory);
+    });
     const tmp = `${this.failuresFile}.${randomUUID()}.tmp`;
     try {
       writeFileSync(tmp, JSON.stringify(failures), { mode: 0o600, flag: 'wx' });
       renameSync(tmp, this.failuresFile);
     } catch {
-      console.error('[queue] 无法保存失败记录。');
+      if (required) throw new UserAction('无法保存队列记录，任务未入队。');
+      console.error('[queue] 无法保存队列记录。');
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -258,6 +284,7 @@ export class PublishQueue {
       account: string;
       archiveId?: string;
       collectionId?: string;
+      reviewKey?: string;
       imageSummary?: string;
       maxAutoRetries?: number;
     },
@@ -273,6 +300,7 @@ export class PublishQueue {
       account: meta.account || '',
       ...(meta.archiveId ? { archiveId: meta.archiveId } : {}),
       ...(meta.collectionId ? { collectionId: meta.collectionId } : {}),
+      ...(meta.reviewKey ? { reviewKey:meta.reviewKey } : {}),
       ...(meta.imageSummary ? { imageSummary: meta.imageSummary } : {}),
       status: 'queued',
       stage: '已入队，等待执行',
@@ -284,8 +312,10 @@ export class PublishQueue {
       finishedAt: null,
     };
     this.entries.unshift({ task, executor });
+    try { this.saveCollectionHistory(true); }
+    catch (error) { this.entries.shift(); throw error; }
     this.trim();
-    void this.drain();
+    queueMicrotask(() => void this.drain());
     return { ...task };
   }
 
@@ -367,7 +397,7 @@ export class PublishQueue {
     if (this.entries.length <= this.maxHistory) return;
     for (let i = this.entries.length - 1; i >= 0 && this.entries.length > this.maxHistory; i--) {
       const task = this.entries[i]!.task;
-      if (['completed', 'failed', 'cancelled'].includes(task.status) && !needsReview(task)) {
+      if (['completed', 'failed', 'cancelled'].includes(task.status) && !holdsSource(task)) {
         this.entries.splice(i, 1);
       }
     }
@@ -391,11 +421,15 @@ export class PublishQueue {
         const { task, executor } = next;
         task.status = 'running';
         task.startedAt = Date.now();
+        this.saveCollectionHistory();
         task.error = undefined;
         task.message = undefined;
 
         const ctx: QueueContext = {
-          checkpoint: (message, account) => this.checkpoint(task, message, account),
+          checkpoint: Object.assign(
+            (message?: string, account?: string) => this.checkpoint(task, message, account),
+            { recordSubmission:(id: string) => { task.submissionId = id; this.saveCollectionHistory(); } },
+          ),
           setStage: (stage, progress) => {
             const prefix = task.maxAttempts > 1 && task.attempts > 1 ? `[第 ${task.attempts}/${task.maxAttempts} 次] ` : '';
             task.stage = `${prefix}${stage}`;
@@ -422,6 +456,7 @@ export class PublishQueue {
             if (result.submissionId) task.submissionId = result.submissionId;
             if (result.publication) task.publication = result.publication;
             task.requiresReview = result.requiresReview;
+            if (result.reviewKey) task.reviewKey = result.reviewKey;
             if (result.failed) {
               errMsg = result.message || '任务执行失败。';
             } else {
@@ -430,7 +465,7 @@ export class PublishQueue {
               task.status = 'completed';
               task.stage = task.attempts > 1 ? `已完成（第 ${task.attempts} 次重试成功）` : '已完成';
               task.message = result.message || '任务已完成';
-              if (task.collectionId && needsReview(task)) this.saveCollectionHistory();
+              this.saveCollectionHistory();
               break;
             }
           } catch (error) {
@@ -459,7 +494,7 @@ export class PublishQueue {
             : '执行失败';
           task.progress = 100;
           task.error = errMsg ?? '任务执行失败。';
-          if (task.collectionId) this.saveCollectionHistory();
+          this.saveCollectionHistory();
           break;
         }
       }
@@ -478,6 +513,7 @@ export class PublishQueue {
     }
     task.status = 'cancelled';
     this.entries.splice(index, 1);
+    this.saveCollectionHistory();
     this.wake();
   }
 
@@ -490,6 +526,7 @@ export class PublishQueue {
     entry.task.status = 'cancelled';
     entry.task.stage = '已手动取消';
     entry.task.finishedAt = Date.now();
+    this.saveCollectionHistory();
     return { ...entry.task };
   }
 
@@ -531,7 +568,7 @@ export class PublishQueue {
     let removed = 0;
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const task = this.entries[i]!.task;
-      if (['completed', 'failed', 'cancelled'].includes(task.status) && !needsReview(task)) {
+      if (['completed', 'failed', 'cancelled'].includes(task.status) && !holdsSource(task)) {
         this.entries.splice(i, 1);
         removed++;
       }
@@ -561,10 +598,24 @@ export class PublishQueue {
     this.saveCollectionHistory();
   }
 
+  recordExternalReview(reviewKey: string, success: boolean, message: string, workUrl?: string) {
+    for (const {task} of this.entries) {
+      if (task.reviewKey !== reviewKey || !task.requiresReview) continue;
+      task.status = success ? 'completed' : 'failed';
+      task.requiresReview = false;
+      task.stage = '已回填人工结果';
+      task.error = undefined;
+      task.message = message;
+      if (workUrl) task.workUrl = workUrl;
+    }
+    this.saveCollectionHistory();
+  }
+
   recordPublicationLookup(submissionId: string, publication: PublicationOutcome, workUrl: string | null) {
     for (const { task } of this.entries) {
       if (task.submissionId !== submissionId || !task.publication) continue;
-      const previouslyUnconfirmed = ['submitted', 'unknown'].includes(task.publication.state);
+      const wasLocalSchedule = task.publication.mode === 'local' && task.publication.state === 'queued';
+      const previouslyUnconfirmed = ['queued', 'scheduled', 'reviewing', 'submitted', 'unknown'].includes(task.publication.state);
       task.publication = publication;
       if (workUrl) task.workUrl = workUrl;
       if (previouslyUnconfirmed && publication.manualReview?.result === 'not_published') {
@@ -572,6 +623,22 @@ export class PublishQueue {
         task.status = 'failed';
         task.stage = '人工确认未发布';
         task.error = undefined;
+      } else if (previouslyUnconfirmed && ['failed', 'blocked', 'missed', 'cancelled'].includes(publication.state)) {
+        task.requiresReview = false;
+        task.status = publication.state === 'cancelled' ? 'cancelled' : 'failed';
+        task.stage = publication.state === 'cancelled' ? '已取消排期' : '排期执行未完成';
+        task.error = publication.message ?? undefined;
+        if (wasLocalSchedule && publication.state !== 'cancelled') task.failureAction = 'schedule';
+      } else if (previouslyUnconfirmed && task.restored && publication.state === 'confirmed') {
+        task.requiresReview = false;
+        task.status = 'failed';
+        task.stage = '服务重启 · 提交前中断';
+        task.error = '原任务没有发送到平台。';
+      } else if (previouslyUnconfirmed && publication.state === 'unknown') {
+        task.requiresReview = true;
+        task.status = 'failed';
+        task.stage = '待人工核对';
+        task.error = publication.message ?? undefined;
       } else if (previouslyUnconfirmed && ['published', 'scheduled', 'reviewing'].includes(publication.state)) {
         task.requiresReview = false;
         if (publication.manualReview) task.stage = '已回填人工结果';
@@ -581,7 +648,7 @@ export class PublishQueue {
           task.error = undefined;
         }
       }
-      if (task.collectionId) this.saveCollectionHistory();
+      this.saveCollectionHistory();
     }
   }
 

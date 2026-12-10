@@ -42,6 +42,9 @@ export class Agent {
       this.assertDraftVersion(job);
       this.future(op.scheduledAt);
       const duplicate = this.store.activePublication(op.draft.id, job.id, op.draft.version);
+      if (op.sourceArchiveId && this.store.activeArchivePublication(op.sourceArchiveId, job.account, job.id)) {
+        throw new UserAction('该归档已有发布任务，请先核实原任务。');
+      }
       if (duplicate) throw new UserAction('此草稿已有有效发布任务或结果待核实，请先查看原任务。');
     } else {
       const { action, target } = job.operation.request;
@@ -124,7 +127,7 @@ export class Agent {
       let claimed = false;
       try {
         const sent = await this.browser.sendCommentReply(account, handle, work, item, reply, ready, () => {
-          claimed = this.store.claimCommentReply(handle, item.key);
+          claimed = this.store.claimCommentReply(handle, item.key, {workTitle:work.title,author:item.author,comment:item.text,reply});
           return claimed;
         });
         if (sent) this.store.confirmCommentReply(handle, item.key);
@@ -135,6 +138,14 @@ export class Agent {
         throw error;
       }
     });
+  }
+
+  douyin_pending_comment_replies(account: string) {
+    return this.store.pendingCommentReplies(this.identity(account));
+  }
+
+  douyin_review_comment_reply(account: string, key: string, sent: boolean) {
+    return this.serial(account, () => this.store.reviewCommentReply(this.identity(account), key, sent));
   }
 
   douyin_history_musics({account}: {account: string}) {
@@ -164,6 +175,9 @@ export class Agent {
     return this.serial(account, async () => {
       if (!this.store.account(account)) throw new UserAction('请先登记账号。');
       if (draftId && this.store.draft(draftId).account !== account) throw new UserAction('草稿归属不符。');
+      if (draftId && this.store.draftHasLocalSchedule(account, draftId)) {
+        throw new UserAction('草稿已有待执行的本机排期。请先到「作品与排期」取消原排期，再修改草稿。');
+      }
       return this.store.saveDraft(account, await importContent(this.root, content), draftId);
     });
   }
@@ -172,8 +186,15 @@ export class Agent {
     return this.store.drafts(account);
   }
   douyin_delete_draft({account, draftId}: {account: string; draftId?: string}) {
-    if (!this.store.account(account)) throw new UserAction('请先登记账号。');
-    return { removed: this.store.deleteDraft(account, draftId) };
+    return this.serial(account, () => {
+      if (!this.store.account(account)) throw new UserAction('请先登记账号。');
+      if (draftId && this.store.draftHasLocalSchedule(account, draftId)) {
+        throw new UserAction('草稿已有待执行的本机排期。请先到「作品与排期」取消原排期，再删除草稿。');
+      }
+      const before = draftId ? 0 : this.store.drafts(account).length;
+      const removed = this.store.deleteDraft(account, draftId);
+      return { removed, skipped: draftId ? 0 : before - removed };
+    });
   }
 
   private async isVerification(account: string, error: unknown) {
@@ -203,7 +224,7 @@ export class Agent {
 ${advice}`;
   }
 
-  douyin_preview({draftId, scheduledAt, mode}: Input<'douyin_preview'>, checkpoint?: PublishCheckpoint) {
+  douyin_preview({draftId, scheduledAt, mode}: Input<'douyin_preview'>, checkpoint?: PublishCheckpoint, sourceArchiveId?: string) {
     const account = this.store.draft(draftId).account;
     return this.serial(account, async () => {
       const draft = this.store.draft(draftId);
@@ -232,9 +253,9 @@ ${advice}`;
         preview = await prepare(null);
       }
       if (!preview.supported) throw new UserAction(await this.publishIssue('准备发布预览', new UserAction('无法准备发布预览，请检查浏览器。')));
-      if (execution === 'native') this.future(at);
+      this.future(at);
       const job = this.store.preview(account, {
-        type: 'publish', draft, identity, scheduledAt: at, mode: execution,
+        type: 'publish', draft, identity, scheduledAt: at, mode: execution, sourceArchiveId,
         visibilityLabel: preview.visibilityLabel,
         ...(preview.musicLabel ? { musicLabel: preview.musicLabel } : {}),
         formSummary: preview.formSummary,
@@ -242,18 +263,22 @@ ${advice}`;
       return { previewId: job.id, account, handle: identity, content: draft.content, version: draft.version,
         visibility: preview.visibilityLabel, musicLabel: preview.musicLabel ?? null, mode: execution, scheduledAtBeijing: at === null ? null : beijing(at),
         confirmation: '请让用户确认此账号、该版本内容、可见范围和发布时间。',
-        localRequirements: execution === 'local' ? 'Mac 需在线并保持已登录系统，抖音会话需有效。' : null, fallback };
+        localRequirements: execution === 'local' ? '本机服务需在线，抖音创作者中心需保持登录。' : null, fallback };
     });
   }
 
   async douyin_auto_publish(input: {
     account: string;
     draftId?: string;
+    sourceArchiveId?: string;
     content?: Content;
     scheduledAt?: string;
     mode?: 'auto' | 'local';
   }, checkpoint?: PublishCheckpoint) {
     await checkpoint?.();
+    if (input.sourceArchiveId && this.store.activeArchivePublication(input.sourceArchiveId, input.account)) {
+      throw new UserAction('该归档已有发布任务，请先核实原任务。');
+    }
     let targetDraftId = input.draftId;
     if (input.content) {
       assertDouyinCaptionLength(input.content);
@@ -269,9 +294,10 @@ ${advice}`;
       draftId: targetDraftId,
       scheduledAt: input.scheduledAt,
       mode: input.mode ?? 'auto',
-    }, checkpoint);
+    }, checkpoint, input.sourceArchiveId);
     await checkpoint?.();
     const confirmed = await this.douyin_confirm({ previewId: prepared.previewId });
+    checkpoint?.recordSubmission?.(confirmed.submissionId!);
     return this.douyin_submit({ submissionId: confirmed.submissionId! }, checkpoint);
   }
 
@@ -405,25 +431,40 @@ ${advice}` });
     }
   }
 
-  private async reconcile(job: Job): Promise<Job> {
+  private async reconcile(job: Job, readWorks: BrowserAdapter['works'] = this.browser.works.bind(this.browser)): Promise<Job> {
     const op = job.operation;
     if (op.type === 'change') {
       if (op.request.target.type !== 'native' || !job.evidence.workId) return job;
-      const work = await this.findWork(job.account, op.identity, job.evidence.workId);
+      const work = await this.findWork(job.account, op.identity, job.evidence.workId, undefined, readWorks);
       const confirm = op.request.action.type === 'reschedule'
         ? work?.status === 'scheduled' && work.scheduledAt === Date.parse(op.request.action.scheduledAt)
-        : Boolean(job.evidence.receipt) && (!work || (work.status !== 'unknown' && work.status !== 'scheduled'));
-      return this.store.update(job, confirm ? (op.request.action.type === 'cancel' ? 'cancelled' : 'updated') : 'unknown',
-        {evidence: {...job.evidence, work: work ?? undefined}, ...(!confirm && {error: '尚无法从作品列表核实排期变更。'})});
+        : Boolean(job.evidence.receipt) && (!work || work.status === 'failed');
+      if (!confirm) return this.store.update(job, 'unknown', {
+        evidence:{ ...job.evidence, work:work ?? undefined }, error:'尚无法从作品列表核实排期变更。',
+      });
+      const cancelled = op.request.action.type === 'cancel';
+      this.store.db.exec('BEGIN IMMEDIATE');
+      try {
+        const relatedSubmissionIds = this.store.syncNativePublication(job.account, job.evidence.workId,
+          cancelled ? 'cancelled' : 'scheduled', cancelled ? undefined : work?.scheduledAt ?? undefined);
+        const result = this.store.update(job, cancelled ? 'cancelled' : 'updated', {
+          evidence:{ ...job.evidence, work:work ?? undefined, relatedSubmissionIds },
+        });
+        this.store.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        this.store.db.exec('ROLLBACK');
+        throw error;
+      }
     }
 
     let matches: Work[];
     if (job.evidence.workId) {
-      const work = await this.findWork(job.account, op.identity, job.evidence.workId, op.draft.content.kind);
+      const work = await this.findWork(job.account, op.identity, job.evidence.workId, op.draft.content.kind, readWorks);
       matches = work ? [work] : [];
     } else {
       if (!job.evidence.before) return job;
-      const works = await this.browser.works(job.account, op.identity, 1, op.draft.content.kind);
+      const works = await readWorks(job.account, op.identity, 1, op.draft.content.kind);
       matches = works.filter(work => work.id && !job.evidence.before!.includes(work.id)
         && comparable(work.title, op)
         && (op.mode !== 'native' || work.scheduledAt === op.scheduledAt));
@@ -459,11 +500,55 @@ ${advice}` });
     const current = this.store.job(submissionId, true);
     return this.serial(current.account, async () => {
       const job = this.store.job(submissionId, true);
-      if (!refresh || job.evidence.manualReview || !['submitted', 'unknown', 'scheduled', 'reviewing', 'published'].includes(job.state)) return publicJob(job);
-      this.assertIdentity(job);
-      try { return publicJob(await this.reconcile(job)); }
-      catch (error) { return {...publicJob(job), refreshError: issue(error)}; }
+      return refresh ? this.refreshPublication(job) : publicJob(job);
     });
+  }
+
+  private async refreshPublication(job: Job, readWorks?: BrowserAdapter['works']) {
+    if (job.evidence.manualReview || !['submitted', 'unknown', 'scheduled', 'reviewing', 'published'].includes(job.state)) return publicJob(job);
+    this.assertIdentity(job);
+    try { return publicJob(await this.reconcile(job, readWorks)); }
+    catch (error) { return {...publicJob(job), refreshError: issue(error)}; }
+  }
+
+  async douyin_jobs_lookup(submissionIds: string[]) {
+    type Result = { submissionId: string; job?: Awaited<ReturnType<Agent['refreshPublication']>>; error?: string };
+    const ids = [...new Set(submissionIds)];
+    const groups = new Map<string, string[]>();
+    const results = new Map<string, Result>();
+    for (const submissionId of ids) {
+      try {
+        const { account } = this.store.job(submissionId, true);
+        const group = groups.get(account) ?? [];
+        group.push(submissionId);
+        groups.set(account, group);
+      } catch (error) {
+        results.set(submissionId, { submissionId, error:issue(error) });
+      }
+    }
+    for (const [account, group] of groups) {
+      await this.serial(account, async () => {
+        const pages = new Map<string, Promise<Work[]>>();
+        const readWorks: BrowserAdapter['works'] = (name, identity, page, kind) => {
+          const key = JSON.stringify([identity, page, kind]);
+          let rows = pages.get(key);
+          if (!rows) {
+            rows = this.browser.works(name, identity, page, kind);
+            pages.set(key, rows);
+          }
+          return rows;
+        };
+        for (const submissionId of group) {
+          try {
+            const job = await this.refreshPublication(this.store.job(submissionId, true), readWorks);
+            results.set(submissionId, { submissionId, job });
+          } catch (error) {
+            results.set(submissionId, { submissionId, error:issue(error) });
+          }
+        }
+      });
+    }
+    return [...results.values()];
   }
 
   douyin_works({account, page, source}: Input<'douyin_works'>) {
@@ -491,9 +576,10 @@ ${advice}` });
     });
   }
 
-  private async findWork(account: string, identity: string, id: string, kind?: Publish['draft']['content']['kind']) {
+  private async findWork(account: string, identity: string, id: string, kind?: Publish['draft']['content']['kind'],
+    readWorks: BrowserAdapter['works'] = this.browser.works.bind(this.browser)) {
     for (let page = 1; page <= 3; page++) {
-      const works = await this.browser.works(account, identity, page, kind);
+      const works = await readWorks(account, identity, page, kind);
       const work = works.find(candidate => candidate.id === id);
       if (work || !works.length) return work;
     }
@@ -532,15 +618,17 @@ ${advice}` });
     });
   }
 
-  async tick() {
+  async tick(onResult?: (job: ReturnType<typeof publicJob>) => void) {
     await Promise.all(this.store.due().map(current => this.serial(current.account, async () => {
       const job = this.store.job(current.id);
       if (job.state !== 'queued' || job.dueAt === null || job.dueAt > this.now()) return;
       if (this.now() - job.dueAt > LATE_MS) {
-        this.store.update(job, 'missed', {error: '超过 10 分钟补发窗口，请重新排期。'});
+        const missed = this.store.update(job, 'missed', {error: '超过 10 分钟补发窗口，请重新排期。'});
+        onResult?.(publicJob(missed));
         return;
       }
-      await this.execute(job);
+      const result = await this.execute(job);
+      onResult?.(publicJob(result));
     })));
   }
 }
@@ -549,7 +637,8 @@ function isScheduled(work: Work): work is Work & {scheduledAt: number} {
 }
 function comparable(title: string, op: Publish) {
   const norm = (value: string) => value.trim().replace(/[\s\u200b]+/gu, ' ');
-  return norm(op.formSummary) === norm(title);
+  const actual = norm(title);
+  return Boolean(actual) && [op.formSummary, op.draft.content.title].some(expected => norm(expected) === actual);
 }
 function issue(error: unknown) {
   if (error instanceof UserAction) return error.message;
@@ -573,6 +662,9 @@ function publicJob(job: Job) {
     draftId: job.operation.type === 'publish' ? job.operation.draft.id : null,
     musicLabel: job.operation.type === 'publish' ? (job.operation.musicLabel ?? null) : null,
     scheduledAt,
+    relatedSubmissionIds:job.evidence.relatedSubmissionIds,
+    localTargetSubmissionId: job.operation.type === 'change' && job.operation.request.target.type === 'local'
+      ? job.operation.request.target.id : undefined,
     scheduledAtBeijing: scheduledAt === null ? null : beijing(scheduledAt),
     manualReview: job.evidence.manualReview, canManuallyReview: canManuallyReview(job),
     work: job.evidence.work ?? null, receipt: job.evidence.receipt ?? null, message: job.error,

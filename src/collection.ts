@@ -417,13 +417,14 @@ export class ContentCollection {
     return target;
   }
 
-  removeFromStaging(ids: string[], next: 'collected' | 'dispatched' = 'collected') {
+  removeFromStaging(ids: string[], next: 'collected' | 'dispatched' = 'collected', plans?: Map<string, CollectionPublishPlan>) {
     const items = this.read();
     const targets = items.filter(item => ids.includes(item.id) && item.stage === 'staging');
     if (targets.length !== ids.length) throw new UserAction('有作品已移出待发，请刷新发布管理。');
     const updatedAt = Date.now();
     for (const target of targets) {
       target.stage = next;
+      target.publishPlan = plans?.get(target.id) ?? target.publishPlan;
       target.updatedAt = updatedAt;
     }
     this.write(items);
@@ -455,11 +456,15 @@ export class ContentCollection {
     dispatchMode?: 'now' | 'auto' | 'local';
     staggerStartAt?: string;
     staggerMinutes?: number;
-  }): CollectionItem[] {
+  }, persist = true): CollectionItem[] {
     const items = this.read();
     const byId = new Map(items.map(i => [i.id, i]));
-    const targets = input.ids.map(id => byId.get(id)).filter((i): i is CollectionItem => Boolean(i));
-    if (!targets.length) throw new UserAction('请选择至少一条待发作品。');
+    const ids = [...new Set(input.ids)];
+    const targets = ids.map(id => byId.get(id));
+    if (!targets.length || targets.some(item => item?.stage !== 'staging')) {
+      throw new UserAction('有作品已移出待发，请刷新发布管理。');
+    }
+    const planned = targets as CollectionItem[];
 
     const startMs = input.staggerStartAt ? Date.parse(input.staggerStartAt) : Date.now() + 15 * 60_000;
     if (!Number.isFinite(startMs) || startMs <= Date.now()) {
@@ -471,7 +476,7 @@ export class ContentCollection {
       return `${shifted.toISOString().slice(0, 16)}+08:00`;
     };
 
-    targets.forEach((target, idx) => {
+    planned.forEach((target, idx) => {
       if (input.account) target.publishPlan.account = input.account;
       if (input.visibility) target.publishPlan.visibility = input.visibility;
       if (input.music) target.publishPlan.music = collectionMusicPlanSchema.parse(input.music);
@@ -483,8 +488,8 @@ export class ContentCollection {
       }
       target.updatedAt = Date.now();
     });
-    this.write(items);
-    return targets;
+    if (persist) this.write(items);
+    return planned;
   }
 
   markPublished(id: string, workUrl?: string | null) {

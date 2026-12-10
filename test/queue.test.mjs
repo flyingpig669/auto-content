@@ -153,6 +153,36 @@ test('提交结果待核对时，禁止队列自动与手动重发', async () =>
   assert.equal(queue.snapshot().items.length, 1);
 });
 
+test('服务重启保留暂停中的收藏任务，恢复时可退回待发而不会执行', async t => {
+  const root=await mkdtemp(join(tmpdir(),'hub-paused-restart-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const old=new PublishQueue({root});
+  old.setPaused(true);
+  const job=old.enqueue({kind:'direct_publish',title:'未执行',account:'main',collectionId:'paused-source'},async()=>assert.fail());
+  const restored=new PublishQueue({root});
+  assert.equal(restored.snapshot().items[0].status,'failed');
+  assert.match(restored.snapshot().items[0].error,/尚未执行/u);
+  restored.returnFailedCollection(job.id,id=>assert.equal(id,'paused-source'));
+});
+
+test('本机排期入队后保留关联，失败后可退回待发台', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'hub-local-schedule-history-'));
+  t.after(() => rm(root, { recursive:true, force:true }));
+  const queue = new PublishQueue({ root });
+  const task = queue.enqueue({kind:'direct_publish',title:'待执行排期',account:'main',collectionId:'scheduled-item'},async()=>({
+    submissionId:'local-schedule',
+    publication:{state:'queued',mode:'local',scheduledAtBeijing:'2026-12-10 23:00',message:null},
+  }));
+  for (let i=0; i<30 && queue.snapshot().counts.active; i++) await sleep(10);
+  const restarted=new PublishQueue({root});
+  assert.equal(restarted.clearFinished().removed,0);
+  assert.equal(restarted.hasActiveCollectionTask('scheduled-item'),true);
+  restarted.recordPublicationLookup('local-schedule',
+    {state:'blocked',mode:'local',scheduledAtBeijing:'2026-12-10 23:00',message:'账号需要重新登录'},null);
+  assert.equal(restarted.snapshot().items[0].status,'failed');
+  restarted.returnFailedCollection(task.id,id=>assert.equal(id,'scheduled-item'));
+});
+
 test('发布成功回执仍待核实的收藏任务在重启后保留', async t => {
   const root = await mkdtemp(join(tmpdir(), 'hub-pending-receipt-'));
   t.after(() => rm(root, { recursive:true, force:true }));

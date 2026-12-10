@@ -25,65 +25,233 @@ export function publicationLookupResult(job) {
     published:'已从抖音作品列表核实发布成功。',
     receipt_pending:'已收到发布成功回执，作品状态仍待核实。',
     unknown:'回查后结果仍待核实。',
+    manual_published:'人工确认已发布。', manual_not_published:'人工确认未发布。',
   };
   if (job.collectionWarning) return { state, message:job.collectionWarning, error:true };
   return { state, message:messages[state] ?? `回查结果 · ${publicationStates[state] ?? state}` };
+}
+
+export function isPublicationPending(job) {
+  return Boolean(job && !job.manualReview && ['submitted', 'unknown'].includes(job.state));
+}
+
+export function createPublicationBatch({ api, action, message, onResults, onChange }) {
+  const toolbar = el('div', undefined, 'actions');
+  const allLabel = el('label', undefined, 'col-check-label');
+  const all = el('input');
+  all.type = 'checkbox';
+  allLabel.append(all, '全选可核实任务');
+  const selectedCount = el('span', '', 'meta');
+  const status = feedback();
+  const run = button('一键核实', () => void verify(), 'primary');
+  const manual = button('一键人工核实', () => {
+    const ids = [...selected];
+    if (!ids.length || pending.size) return;
+    showManualResultForm({
+      action, title:`${ids.length} 条选中任务`, items:ids.map(id=>titles.get(id) ?? id), help:'请先在抖音后台核实这些任务。选中的任务会写入同一核实结果。',
+      async save(result) {
+        if (pending.size || ids.some(id => !available.has(id))) throw new Error('所选任务已变化，请刷新后重新选中。');
+        let saved = 0;
+        let failed = 0;
+        const request = pending = new Set(ids);
+        update();
+        onChange();
+        try {
+          for (let start = 0; start < ids.length; start += 100) {
+            const response = await api('/api/douyin/jobs/manual-result', { ...result, submissionIds:ids.slice(start,start + 100) });
+            if (pending !== request) break;
+            for (const entry of response.results) {
+              if (entry.job) { saved++; selected.delete(entry.submissionId); }
+              else failed++;
+            }
+            onResults(response);
+          }
+          if (pending === request) message(status, `人工核实已保存 ${saved} 条 · 失败 ${failed} 条`, Boolean(failed));
+          return { message:'' };
+        } finally {
+          if (pending === request) {
+            pending = new Set();
+            update();
+            onChange();
+          }
+        }
+      },
+    });
+  }, 'secondary');
+  toolbar.append(allLabel, selectedCount, run, manual, status);
+  const checks = new Map();
+  const titles = new Map();
+  const selected = new Set();
+  let available = new Set();
+  let pending = new Set();
+
+  function update() {
+    toolbar.hidden = !available.size && !status.textContent;
+    allLabel.hidden = !available.size;
+    selectedCount.hidden = !available.size;
+    run.hidden = !available.size && !pending.size;
+    all.disabled = !available.size || Boolean(pending.size);
+    all.checked = Boolean(available.size) && selected.size === available.size;
+    all.indeterminate = Boolean(selected.size) && !all.checked;
+    run.disabled = !selected.size || Boolean(pending.size);
+    manual.disabled = run.disabled;
+    manual.hidden = run.hidden;
+    run.textContent = pending.size ? '正在批量核实…' : '一键核实';
+    selectedCount.textContent = `已选 ${selected.size} 条`;
+    for (const [id, check] of checks) {
+      check.checked = selected.has(id);
+      check.disabled = Boolean(pending.size);
+    }
+  }
+
+  all.addEventListener('change', () => {
+    selected.clear();
+    if (all.checked) for (const id of available) selected.add(id);
+    update();
+  });
+
+  async function verify() {
+    if (!selected.size || pending.size) return;
+    const ids = [...selected];
+    const request = pending = new Set(ids);
+    message(status, `正在核实 ${ids.length} 条任务…`);
+    update();
+    onChange();
+    try {
+      const counts = { published:0, pending:0, other:0, failed:0 };
+      for (let start = 0; start < ids.length; start += 100) {
+        const response = await api('/api/douyin/jobs/lookup', { submissionIds:ids.slice(start, start + 100) });
+        if (pending !== request) return;
+        for (const entry of response.results) {
+          const job = entry.job;
+          if (!job || job.refreshError) counts.failed++;
+          else if (publicationDisplayState(job) === 'published') counts.published++;
+          else if (isPublicationPending(job)) counts.pending++;
+          else counts.other++;
+          if (job && !job.refreshError && !isPublicationPending(job)) selected.delete(entry.submissionId);
+        }
+        onResults(response);
+      }
+      message(status, `核实完成 · 已发布 ${counts.published} · 仍待核实 ${counts.pending} · 其他状态 ${counts.other} · 回查失败 ${counts.failed}`, Boolean(counts.failed));
+    } catch (error) {
+      if (pending === request) message(status, error.message, true);
+    } finally {
+      if (pending === request) {
+        pending = new Set();
+        update();
+        onChange();
+      }
+    }
+  }
+
+  return {
+    toolbar,
+    isPending: id => pending.has(id),
+    sync(ids) {
+      available = new Set(ids);
+      checks.clear();
+      titles.clear();
+      for (const id of selected) if (!available.has(id)) selected.delete(id);
+      update();
+    },
+    reset() {
+      pending = new Set();
+      selected.clear();
+      message(status, '');
+      this.sync([]);
+    },
+    checkbox(id, title) {
+      titles.set(id,title);
+      const check = el('input');
+      check.type = 'checkbox';
+      check.checked = selected.has(id);
+      check.disabled = Boolean(pending.size);
+      check.setAttribute('aria-label', `选中核实 ${title}`);
+      check.addEventListener('change', () => {
+        if (check.checked) selected.add(id);
+        else selected.delete(id);
+        update();
+      });
+      const label = el('label', undefined, 'col-check-label');
+      label.append(check, '选中');
+      checks.set(id, check);
+      return label;
+    },
+  };
 }
 
 export function manualReviewDetails(review) {
   return review ? [`核实于 ${formatTime(review.reviewedAt)}（北京时间）`, review.note].filter(Boolean).join(' · ') : '';
 }
 
-export function manualReviewButton({ api, action, submissionId, title, onSaved }) {
-  return button('人工核实', () => {
-    const { dialog, body } = openModal('回填人工核实结果');
-    const status = feedback();
-    const form = el('form', undefined, 'stack');
-    const resultLabel = el('label', '核实结果');
-    const result = el('select');
-    result.id = 'manual-review-result';
-    resultLabel.htmlFor = result.id;
-    result.required = true;
-    result.append(new Option('请选择', ''), new Option('已发布', 'published'), new Option('未发布', 'not_published'));
-    const workLabel = el('label', '抖音作品链接（可选）');
-    const workUrl = el('input');
+export function showManualResultForm({
+  action, title, help, save, items = [], positive = '已发布', negative = '未发布', linkLabel,
+}) {
+  const { dialog, body } = openModal('回填人工核实结果');
+  const status = feedback();
+  const form = el('form', undefined, 'stack');
+  const resultLabel = el('label', '核实结果');
+  const result = el('select');
+  result.id = 'manual-review-result';
+  resultLabel.htmlFor = result.id;
+  result.required = true;
+  result.append(new Option('请选择', ''), new Option(positive, 'published'), new Option(negative, 'not_published'));
+  const workField = el('div');
+  const workUrl = el('input');
+  workUrl.type = 'url';
+  workUrl.maxLength = 2048;
+  if (linkLabel) {
     workUrl.id = 'manual-review-work';
+    const workLabel = el('label', linkLabel);
     workLabel.htmlFor = workUrl.id;
-    workUrl.type = 'url';
-    workUrl.maxLength = 2048;
-    workUrl.placeholder = 'https://www.douyin.com/video/…';
-    const workField = el('div');
     workField.append(workLabel, workUrl);
-    workField.hidden = true;
-    workUrl.disabled = true;
-    result.addEventListener('change', () => {
-      workField.hidden = result.value !== 'published';
-      workUrl.disabled = workField.hidden;
-    });
-    const noteLabel = el('label', '核实备注（可选）');
-    const note = el('textarea');
-    note.id = 'manual-review-note';
-    noteLabel.htmlFor = note.id;
-    note.maxLength = 500;
-    note.rows = 3;
-    const save = el('button', '保存人工结果', 'button primary');
-    save.type = 'submit';
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      void action(form, status, async () => {
-        const response = await api('/api/douyin/job/manual-result', {
-          submissionId, result:result.value, note:note.value.trim() || undefined,
-          workUrl:workUrl.disabled ? undefined : workUrl.value.trim() || undefined,
-        });
-        dialog.close();
-        onSaved(response);
-        return { message:'人工核实结果已保存。' };
+  }
+  function toggleLink() {
+    workField.hidden = !linkLabel || result.value !== 'published';
+    workUrl.disabled = workField.hidden;
+  }
+  toggleLink();
+  result.addEventListener('change', toggleLink);
+  const noteLabel = el('label', '核实备注（可选）');
+  const note = el('textarea');
+  note.id = 'manual-review-note';
+  noteLabel.htmlFor = note.id;
+  note.maxLength = 500;
+  note.rows = 3;
+  const submit = el('button', '保存人工结果', 'button primary');
+  submit.type = 'submit';
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void action(form, status, async () => {
+      const next = await save({
+        result:result.value, note:note.value.trim() || undefined,
+        workUrl:workUrl.disabled ? undefined : workUrl.value.trim() || undefined,
       });
+      dialog.close();
+      next?.afterClose?.();
+      return { message:'' };
     });
-    form.append(resultLabel, result, workField, noteLabel, note, status,
-      modalActions(save, button('取消', () => dialog.close())));
-    body.append(el('p', title), el('p', '请先核对抖音后台。确认未发布后，可退回待发重新配置。', 'meta'), form);
   });
+  form.append(resultLabel, result, workField, noteLabel, note, status,
+    modalActions(submit, button('取消', () => dialog.close())));
+  body.append(el('p', title));
+  if (items.length) {
+    const list = el('ul');
+    for (const item of items) list.append(el('li',item));
+    body.append(list);
+  }
+  body.append(el('p', help, 'meta'), form);
+}
+
+export function manualReviewButton({ api, action, submissionId, title, onSaved }) {
+  return button('人工核实', () => showManualResultForm({
+    action, title, linkLabel:'抖音作品链接（可选）',
+    help:'请先核对抖音后台。确认未发布后，可退回待发重新配置。',
+    async save(result) {
+      const response = await api('/api/douyin/job/manual-result', { submissionId, ...result });
+      return { afterClose:() => onSaved(response) };
+    },
+  }));
 }
 
 export function publicationStatusBadge(state, label = publicationStates[state] ?? state) {

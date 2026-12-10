@@ -14,7 +14,7 @@ const itemStatusLabels = {
   queued: '已加入本机排期',
   skipped: '已跳过',
   failed: '失败',
-};
+submitted:'已提交', reviewing:'审核中', unknown:'结果待核实', };
 
 const sortLabels = { hot: '样本热度', latest: '最新发布', top: 'X 热门顺序' };
 const langLabels = { '': '全部语言', zh: '中文', en: '英文', ja: '日语' };

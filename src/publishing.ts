@@ -42,6 +42,7 @@ export async function publishDraft(agent: Publisher, input: PublishInput, checkp
   if (!draftId) throw new UserAction('缺少可发布的草稿或作品内容。');
   const prepared = await agent.douyin_preview({ draftId, scheduledAt: input.scheduledAt, mode: input.mode ?? 'auto' }, checkpoint);
   const confirmed = await agent.douyin_confirm({ previewId: prepared.previewId });
+  checkpoint?.recordSubmission?.(confirmed.submissionId!);
   return agent.douyin_submit({ submissionId: confirmed.submissionId! }, checkpoint);
 }
 
@@ -75,7 +76,7 @@ export function enqueuePublication(
 }
 
 export function summarizeAutomationRun(run: AutomationRun): QueueTaskResult {
-  const unresolved = run.items.find(item => item.status === 'failed' && item.submissionId);
+  const unresolved = run.items.find(item => ['failed','unknown'].includes(item.status) && item.submissionId);
   const recorded = unresolved ?? run.items.find(item => item.workUrl || item.submissionId);
   return {
     title: `全自动流水线（${run.items.length} 条）`,

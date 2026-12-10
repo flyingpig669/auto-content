@@ -1,4 +1,4 @@
-import { button, el, formatTime } from './workspace-ui.js';
+import { button, el, formatTime, resultCard } from './workspace-ui.js';
 
 export function mountComments({ api, byId, action, message, queue }) {
   const prefix = '/api/douyin/comments';
@@ -18,6 +18,7 @@ export function mountComments({ api, byId, action, message, queue }) {
   const results = byId('comment-results');
   const workStatus = byId('comment-work-status');
   const loadWorks = byId('comment-load-works');
+  const pendingResults = byId('comment-pending-results');
   const defaultWork = () => new Option('最近发布的 5 个视频', '');
   let previewId = null;
   let accountSignature = null;
@@ -39,6 +40,8 @@ export function mountComments({ api, byId, action, message, queue }) {
     workRequest++;
     clearPreview();
     catalogue = [];
+    pendingResults.hidden = true;
+    pendingResults.replaceChildren();
     workSearch.value = '';
     filterWorks();
     workStatus.textContent = '';
@@ -173,6 +176,35 @@ export function mountComments({ api, byId, action, message, queue }) {
     if (!account.value) throw new Error('请先绑定抖音账号。');
     await api('/api/douyin/browser', { account: account.value });
     return { message: '已打开抖音窗口，可以登录或完成验证。' };
+  }));
+
+  async function loadPending(name) {
+    const { items } = await api(`${prefix}/pending`, { account:name });
+    if (account.value !== name) return { message:'' };
+    pendingResults.replaceChildren(el('h2', `待核实回复（${items.length}）`));
+    pendingResults.hidden = false;
+    for (const item of items) {
+      const card = resultCard();
+      const controls = el('div', undefined, 'actions');
+      const record = (sent) => void action(controls, feedback, async () => {
+        await api(`${prefix}/manual-result`, { account:name, commentKey:item.key, sent });
+        await loadPending(name);
+        void queue.refresh();
+        return { message:sent ? '已记录人工确认发送。' : '已记录未发送，可重新抽取这条评论。' };
+      });
+      card.append(el('strong',item.details?.workTitle ?? `历史评论 ${item.key.slice(0,12)}`),
+        el('p',formatTime(item.updatedAt),'meta'));
+      if (item.details) card.append(el('p',`${item.details.author} · ${item.details.comment}`), el('p',`待核实回复 · ${item.details.reply}`));
+      controls.append(button('确认已发送',()=>record(true)),button('确认未发送',()=>record(false)));
+      card.append(controls);
+      pendingResults.append(card);
+    }
+    return { message:items.length ? '请在抖音后台核对实际发送结果后确认。' : '当前没有待核实回复。' };
+  }
+
+  byId('comment-review-pending').addEventListener('click', () => action(form, feedback, () => {
+    if (!account.value) throw new Error('请先绑定抖音账号。');
+    return loadPending(account.value);
   }));
 
   form.addEventListener('submit', event => {

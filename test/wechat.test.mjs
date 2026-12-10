@@ -221,3 +221,27 @@ test('微信公众号共用预览和队列，草稿可更新，发表状态可�
   const disk = JSON.parse(await readFile(join(root, 'wechat-state.json'), 'utf8'));
   assert.ok(Object.values(disk.receipts).some(receipt => receipt.pending === 'publish'));
 });
+
+
+test('公众号网页发表待核实支持人工恢复并持久保存结果', async t => {
+  const root=await mkdtemp(join(tmpdir(),'hub-wechat-manual-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  let publisher=new WechatPublisher(root);
+  publisher.bindBrowser('测试号');
+  const source={key:'audit',title:'测试',author:'测试',body:'正文',caption:'正文',version:'1',images:[{path:'/fixture.png',version:'1',url:'/fixture.png'}]};
+  const fields={title:'测试',author:'测试',body:'正文',digest:'',cover:0};
+  const interrupt={async run(_prepared,_mode,_ctx,mark){mark();return {failed:true,requiresReview:true};}};
+  let draft=publisher.prepareBrowser(source,'newspic',fields);
+  await publisher.runBrowser(interrupt,draft,'publish',{});
+  publisher=new WechatPublisher(root);
+  draft=publisher.prepareBrowser(source,'newspic',fields);
+  assert.equal(publisher.browserStatus(draft.key).canReviewPublication,true);
+  publisher.recordManualPublication(draft,{result:'not_published'});
+  assert.equal(publisher.browserStatus(draft.key).problem,undefined);
+  await publisher.runBrowser(interrupt,draft,'publish',{});
+  publisher.recordManualPublication(draft,{result:'published',workUrl:'https://mp.weixin.qq.com/s/example',note:'后台核实'});
+  const actual=new WechatPublisher(root).browserStatus(draft.key);
+  assert.equal(actual.published,true);
+  assert.equal(actual.manualReview.note,'后台核实');
+  assert.equal(actual.canReviewPublication,false);
+});

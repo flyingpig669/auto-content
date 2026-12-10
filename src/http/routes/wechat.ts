@@ -133,6 +133,26 @@ export function registerWechatRoutes(app: HttpApp, deps: {
     });
   });
 
+  app.post('/api/wechat/manual-result', async ctx => {
+    const { previewId, ...review } = await ctx.body(z.strictObject({
+      previewId:z.uuid(),result:z.enum(['published','not_published']),
+      note:z.string().trim().max(500).optional(),workUrl:z.string().url().max(2048).optional(),
+    }));
+    const entry = previews.get(previewId);
+    if (!entry || entry.expiresAt < Date.now()) throw new UserAction('请重新打开待核实稿件。');
+    const prepared = entry.prepared;
+    const content=await loadSource(entry.source);
+    const latest='name' in prepared ? publisher.prepareBrowser(content,prepared.format,prepared.fields)
+      : publisher.prepare(content,prepared.format,prepared.fields);
+    if (latest.fingerprint !== prepared.fingerprint) throw new UserAction('当前账号或稿件已变更，请重新预览。');
+    publisher.recordManualPublication(prepared, review);
+    const published=review.result === 'published';
+    queue.recordExternalReview(`wechat:${prepared.key}`,published,
+      published ? '人工确认公众号已发表。' : '人工确认公众号未发表。',review.workUrl);
+    previews.delete(previewId);
+    ctx.json(200,{ok:true});
+  });
+
   app.post('/api/wechat/submit', async ctx => {
     const { previewId, mode } = await ctx.body(submitSchema);
     const entry = previews.get(previewId);
@@ -150,6 +170,7 @@ export function registerWechatRoutes(app: HttpApp, deps: {
         ? (mode === 'publish' ? 'wechat_browser_publish' : 'wechat_browser_draft')
         : (mode === 'publish' ? 'wechat_publish' : 'wechat_draft'),
       title: prepared.fields.title, account: 'name' in prepared ? prepared.name : prepared.account.name,
+      reviewKey:mode === 'publish' ? `wechat:${prepared.key}` : undefined,
       imageSummary: `${prepared.content.images.length} 张 · ${prepared.format === 'news' ? '图文文章' : '图片消息'}`,
       maxAutoRetries: 0,
     }, async taskCtx => {

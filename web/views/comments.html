@@ -29,11 +29,13 @@
         <div class="actions">
           <button class="button secondary" type="button" id="comment-load-works">读取作品</button>
           <button class="button secondary" type="button" id="comment-open-browser">打开抖音窗口</button>
+          <button class="button secondary" type="button" id="comment-review-pending">核实待确认回复</button>
           <button class="button primary" type="submit" id="comment-start">抽取并生成预览</button>
         </div>
         <p class="meta" id="comment-work-status" role="status"></p>
         <p class="feedback" id="comment-feedback" role="status"></p>
       </form>
+      <section class="panel work-form results" id="comment-pending-results" aria-label="待核实评论" hidden></section>
       <form class="panel work-form" id="comment-preview" hidden>
         <h2>回复预览</h2>
         <div id="comment-results" class="results"></div>

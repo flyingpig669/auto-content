@@ -71,8 +71,8 @@ async function loadWorkspaceResource(file: string, webRoot: URL) {
 export type DashboardAgent = Pick<Agent,
   'douyin_accounts' | 'douyin_connect' | 'douyin_browser' | 'douyin_drafts' | 'douyin_save_draft' |
   'douyin_preview' | 'douyin_confirm' | 'douyin_submit' | 'douyin_works' | 'douyin_job' | 'douyin_schedule_change'> &
-  Partial<Pick<Agent, 'douyin_record_manual_result' | 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics' |
-  'douyin_comment_works' | 'douyin_recent_comment_videos' | 'douyin_comment_candidates' | 'douyin_comment_reply' | 'douyin_hide_job_records'>>;
+  Partial<Pick<Agent, 'douyin_jobs_lookup' | 'douyin_record_manual_result' | 'douyin_auto_publish' | 'douyin_delete_draft' | 'douyin_history_musics' | 'douyin_favorite_musics' |
+  'douyin_pending_comment_replies' | 'douyin_review_comment_reply' | 'douyin_comment_works' | 'douyin_recent_comment_videos' | 'douyin_comment_candidates' | 'douyin_comment_reply' | 'douyin_hide_job_records'>>;
 
 export type DashboardWorkspace = {
   xBrowser: Pick<XBrowser, 'open' | 'search' | 'status'> & Partial<Pick<XBrowser, 'capture'>>;
@@ -114,7 +114,7 @@ export async function startDashboard(
   registerHealthRoutes(app, { agent, trends, archives, automation, queue, musicLibrary, blogs, collection, startedAt, dev, getPort: () => boundPort });
   registerArchiveRoutes(app, { agent, archives, trends, automation, queue, xBrowser: workspace?.xBrowser });
   registerAutomationRoutes(app, { automation, queue });
-  registerDouyinRoutes(app, { agent, assets: workspace?.assets, queue, collection });
+  const recordScheduledResult = registerDouyinRoutes(app, { agent, assets: workspace?.assets, queue, collection });
   registerCommentRoutes(app, { agent, queue, settings: trends.settings });
   registerMusicRoutes(app, { musicLibrary, agent, automation });
   registerBlogRoutes(app, { blogs, agent, musicLibrary, automation, queue, trends, xBrowser: workspace?.xBrowser });
@@ -136,6 +136,17 @@ export async function startDashboard(
     publisher: new WechatPublisher(dataRoot), browser: wechatBrowser, blogs, collection, queue, imageRoots: [dataRoot, cfgRoot],
   });
 
+  for (const task of queue.snapshot().items) {
+    if (!task.submissionId || !['direct_publish','archive_publish','automation_run'].includes(task.kind) ||
+        !['queued','scheduled','reviewing','unknown'].includes(task.publication?.state ?? '')) continue;
+    try {
+      const job = await agent.douyin_job({ submissionId:task.submissionId, refresh:false });
+      recordScheduledResult(job);
+    } catch {
+      console.error('[queue] 无法读取已登记排期的本机记录。');
+    }
+  }
+
   const server = createServer((request, response) => {
     const address = server.address();
     const authority = typeof address === 'object' && address ? `${host}:${address.port}` : '';
@@ -147,5 +158,5 @@ export async function startDashboard(
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('配置中心地址不可用。');
   boundPort = address.port;
-  return { server, app, queue, wechatBrowser, url: `http://${host}:${address.port}` };
+  return { server, app, queue, wechatBrowser, recordScheduledResult, url: `http://${host}:${address.port}` };
 }

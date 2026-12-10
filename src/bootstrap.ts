@@ -264,7 +264,7 @@ export async function startServiceApp(options: ServiceAppOptions = {}) {
   if (dashboard) console.error(`配置中心 ${dashboard.url}${cfg.dev ? '（DEV 热加载模式）' : ''}`);
 
   const scheduler = new Scheduler()
-    .add('douyin-schedule', () => agent.tick())
+    .add('douyin-schedule', () => agent.tick(dashboard?.recordScheduledResult))
     .add('automation-pipeline', () => automation.tick());
   scheduler.start(5000);
   console.error('内容助手本机服务已启动。');

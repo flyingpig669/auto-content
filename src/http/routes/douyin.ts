@@ -49,7 +49,7 @@ export function registerDouyinRoutes(
   app.post('/api/douyin/drafts/delete', async ctx => {
     if (!agent.douyin_delete_draft) throw new UserAction('草稿删除服务不可用。');
     const body = await ctx.body(z.strictObject({ account: accountName, draftId: z.string().uuid().optional() }));
-    ctx.json(200, agent.douyin_delete_draft(body));
+    ctx.json(200, await agent.douyin_delete_draft(body));
   });
 
   app.get('/api/douyin/asset-file', async ctx => {
@@ -88,7 +88,9 @@ export function registerDouyinRoutes(
   });
 
   app.post('/api/douyin/submit', async ctx => {
-    ctx.json(200, await agent.douyin_submit(await ctx.body(tools.douyin_submit.schema)));
+    const job = await agent.douyin_submit(await ctx.body(tools.douyin_submit.schema));
+    await syncChangedSchedules(job);
+    ctx.json(200, job);
   });
 
   app.post('/api/douyin/works', async ctx => {
@@ -98,7 +100,7 @@ export function registerDouyinRoutes(
   function recordJobLookup(submissionId: string, job: Awaited<ReturnType<DashboardAgent['douyin_job']>>) {
     const url = publicationWorkUrl(job);
     const previous = queue.snapshot().items.find(task => task.submissionId === submissionId &&
-      (task.requiresReview || task.publication?.canManuallyReview));
+      (task.requiresReview || ['queued','scheduled','reviewing','submitted'].includes(task.publication?.state ?? '')));
     queue.recordPublicationLookup(submissionId, publicationOutcome(job), url);
     if (job.state === 'published' && previous?.collectionId) {
       try {
@@ -109,10 +111,20 @@ export function registerDouyinRoutes(
     }
   }
 
+  async function syncChangedSchedules(job: Awaited<ReturnType<DashboardAgent['douyin_job']>>) {
+    if (!['cancelled','updated'].includes(job.state)) return;
+    const ids = [...(job.relatedSubmissionIds ?? []), ...(job.localTargetSubmissionId ? [job.localTargetSubmissionId] : [])];
+    for (const submissionId of ids) {
+      const original = await agent.douyin_job({ submissionId, refresh:false });
+      recordJobLookup(submissionId, original);
+    }
+  }
+
   app.post('/api/douyin/job', async ctx => {
     const input = await ctx.body(tools.douyin_job.schema);
     const job = await agent.douyin_job(input);
     if (input.refresh && !('refreshError' in job)) {
+      await syncChangedSchedules(job);
       const collectionWarning = recordJobLookup(input.submissionId, job);
       if (collectionWarning) {
         ctx.json(200, { ...job, collectionWarning });
@@ -122,12 +134,44 @@ export function registerDouyinRoutes(
     ctx.json(200, job);
   });
 
+  app.post('/api/douyin/jobs/lookup', async ctx => {
+    const { submissionIds } = await ctx.body(z.strictObject({ submissionIds: z.array(z.uuid()).min(1).max(100) }));
+    if (!agent.douyin_jobs_lookup) throw new UserAction('当前服务无法批量核实任务。');
+    const results = await agent.douyin_jobs_lookup(submissionIds);
+    for (const entry of results) {
+      if (!entry.job || 'refreshError' in entry.job) continue;
+      await syncChangedSchedules(entry.job);
+      const warning = recordJobLookup(entry.submissionId, entry.job);
+      if (warning) Object.assign(entry.job, { collectionWarning:warning });
+    }
+    ctx.json(200, { results, queue:queue.snapshot() });
+  });
+
   app.post('/api/douyin/job/manual-result', async ctx => {
     if (!agent.douyin_record_manual_result) throw new UserAction('当前服务无法回填人工结果。');
     const { submissionId, ...review } = await ctx.body(manualPublicationResult.extend({ submissionId: z.uuid() }));
     const job = await agent.douyin_record_manual_result(submissionId, review);
     const collectionWarning = recordJobLookup(submissionId, job);
     ctx.json(200, { job, queue: queue.snapshot(), collectionWarning });
+  });
+
+  app.post('/api/douyin/jobs/manual-result', async ctx => {
+    const { submissionIds, ...review } = await ctx.body(manualPublicationResult.omit({ workUrl:true }).extend({
+      submissionIds:z.array(z.uuid()).min(1).max(100),
+    }));
+    const record = agent.douyin_record_manual_result?.bind(agent);
+    if (!record) throw new UserAction('当前服务无法回填人工结果。');
+    const results = [];
+    for (const submissionId of new Set(submissionIds)) {
+      try {
+        const job = await record(submissionId, review);
+        const collectionWarning = recordJobLookup(submissionId, job);
+        results.push({ submissionId, job:{ ...job, collectionWarning } });
+      } catch (error) {
+        results.push({ submissionId, error:error instanceof UserAction ? error.message : '无法写入这条任务的人工结果。' });
+      }
+    }
+    ctx.json(200, { results, queue:queue.snapshot() });
   });
 
   app.post('/api/douyin/jobs/delete', async ctx => {
@@ -142,4 +186,7 @@ export function registerDouyinRoutes(
   app.post('/api/douyin/schedule-change', async ctx => {
     ctx.json(200, await agent.douyin_schedule_change(await ctx.body(tools.douyin_schedule_change.schema)));
   });
+  return (job: Awaited<ReturnType<DashboardAgent['douyin_job']>>) => {
+    if (job.submissionId) recordJobLookup(job.submissionId, job);
+  };
 }

@@ -152,32 +152,32 @@ export function registerCollectionRoutes(
     ctx.json(200, item);
   });
 
+  const dispatchIds = z.array(z.string().min(1).max(80)).min(1).max(50);
+  const planningOptions = z.strictObject({
+    account: accountName.optional(),
+    visibility: z.enum(['public', 'friends', 'private', 'platform_default']).optional(),
+    music: collectionMusicPlanSchema.optional(),
+    dispatchMode: z.enum(['now', 'auto', 'local']).optional(),
+    staggerStartAt: z.iso.datetime({ offset: true, precision: -1 }).optional(),
+    staggerMinutes: z.number().int().min(1).max(720).optional(),
+  });
   app.post('/api/collection/batch-plan', async ctx => {
-    const body = await ctx.body(z.strictObject({
-      ids: z.array(z.string().min(1).max(80)).min(1).max(50),
-      account: accountName.optional(),
-      visibility: z.enum(['public', 'friends', 'private', 'platform_default']).optional(),
-      music: collectionMusicPlanSchema.optional(),
-      dispatchMode: z.enum(['now', 'auto', 'local']).optional(),
-      staggerStartAt: z.iso.datetime({ offset: true, precision: -1 }).optional(),
-      staggerMinutes: z.number().int().min(1).max(720).optional(),
-    }));
+    const body = await ctx.body(planningOptions.extend({ ids:dispatchIds }));
     const updated = collection.batchPlan(body);
     ctx.json(200, { updated });
   });
 
   app.post('/api/collection/dispatch', async ctx => {
-    const { ids } = await ctx.body(z.strictObject({
-      ids: z.array(z.string().min(1).max(80)).min(1).max(30),
-    }));
+    const { ids, plan } = await ctx.body(z.strictObject({ ids:dispatchIds, plan:planningOptions.optional() }));
     await syncAll();
     const accounts = await Promise.resolve(agent.douyin_accounts()).catch(() => []);
     const fallbackAccount = automation?.status().rule.account || accounts[0]?.name || '';
     const libraryEnabled = musicLibrary.getActivePlaylist();
     const targets = [...new Set(ids)];
+    const plans = plan && new Map(collection.batchPlan({ ...plan, ids:targets }, false).map(item => [item.id, item]));
     const publications = targets.map(id => {
       requireAvailable(id);
-      const item = collection.get(id);
+      const item = plans?.get(id) ?? collection.get(id);
       if (!item || item.stage !== 'staging') throw new UserAction('有作品已移出待发，请刷新发布管理。');
       const account = item.publishPlan.account || fallbackAccount;
       if (!account) throw new UserAction('请先在设置中绑定目标抖音账号。');
@@ -220,13 +220,19 @@ export function registerCollectionRoutes(
         `正在按「${imageSummary}」上传填表并挂载配乐…`,
         checkpoint => publishDraft(agent, { account, content, scheduledAt, mode }, checkpoint),
         (workUrl, state) => {
-          if (state !== 'submitted') collection.markPublished(item.id, workUrl);
+          if (state === 'published') collection.markPublished(item.id, workUrl);
         },
       );
     });
 
-    collection.removeFromStaging(targets, 'dispatched');
-    const tasks = publications.map(enqueue => enqueue());
+    const tasks: ReturnType<PublishQueue['enqueue']>[] = [];
+    try {
+      for (const enqueue of publications) tasks.push(enqueue());
+      collection.removeFromStaging(targets, 'dispatched', plans && new Map([...plans].map(([id,item])=>[id,item.publishPlan])));
+    } catch (error) {
+      for (const task of tasks) queue.cancel(task.id);
+      throw error;
+    }
     ctx.json(200, { tasks, removedIds: targets, queue: queue.snapshot() });
   });
 

@@ -130,6 +130,7 @@ export type Work = {
 };
 
 export type Publish = {
+  sourceArchiveId?: string;
   type: 'publish';
   draft: Draft;
   identity: string;
@@ -197,7 +198,7 @@ export type AutomationRule = z.infer<typeof automationRuleSchema>;
 export type AutomationItemLog = {
   archiveId: string;
   title: string;
-  status: 'published' | 'scheduled' | 'queued' | 'skipped' | 'failed';
+  status: 'published' | 'scheduled' | 'queued' | 'submitted' | 'reviewing' | 'unknown' | 'skipped' | 'failed';
   jobId?: string;
   submissionId?: string;
   workId?: string;
@@ -239,7 +240,7 @@ export const manualPublicationResult = z.strictObject({
     .optional(),
 });
 export type ManualPublicationReview = z.infer<typeof manualPublicationResult> & { reviewedAt: number };
-export type Evidence = { manualReview?: ManualPublicationReview; before?: string[]; workId?: string; receipt?: string; work?: Work };
+export type Evidence = { relatedSubmissionIds?: string[]; manualReview?: ManualPublicationReview; before?: string[]; workId?: string; receipt?: string; work?: Work };
 export type Job = {
   id: string; submissionId: string | null; account: string; operation: Operation;
   state: State; dueAt: number | null; revision: number; error: string | null;

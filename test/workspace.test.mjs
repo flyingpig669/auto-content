@@ -620,6 +620,59 @@ test('网页工作台无需 AI 即可搜索、收藏、预览提交和管理排�
   await unresolved.locator('[data-outcome=manual_not_published]').waitFor();
   await unresolved.getByText(/后台未找到作品/u).waitFor();
 
+  const batchJobs=[
+    {state:'unknown',title:'批量核实成功',submissionId:'batch-published',canManuallyReview:true},
+    {state:'submitted',title:'批量核实失败',submissionId:'batch-error',receipt:'发布成功',canManuallyReview:true},
+    {state:'published',title:'已发布不用核实',submissionId:'batch-skip'},
+  ];
+  await page.unroute('**/api/douyin/works');
+  await page.route('**/api/douyin/works',route=>route.fulfill({json:{account:'main',jobs:batchJobs,works:null}}));
+  let batchCalls=0;
+  const batchResponse={results:[
+    {submissionId:'batch-published',job:{...batchJobs[0],state:'published',canManuallyReview:false}},
+    {submissionId:'batch-error',job:{...batchJobs[1],refreshError:'测试网络超时'}},
+  ]};
+  await page.route('**/api/douyin/jobs/lookup',route=>{
+    batchCalls++;
+    assert.deepEqual(new Set(route.request().postDataJSON().submissionIds),new Set(['batch-published','batch-error']));
+    return route.fulfill({json:batchResponse});
+  });
+  await page.getByLabel('筛选状态').selectOption('all');
+  await page.getByRole('button',{name:'刷新本机排期'}).click();
+  const verifyBatch=page.getByRole('button',{name:'一键核实',exact:true});
+  await page.getByRole('checkbox',{name:'全选可核实任务'}).check();
+  await verifyBatch.click();
+  await page.getByText('核实完成 · 已发布 1 · 仍待核实 0 · 其他状态 0 · 回查失败 1',{exact:true}).waitFor();
+  await currentJobs.getByText('回查失败 · 测试网络超时',{exact:true}).waitFor();
+  assert.equal(batchCalls,1);
+  assert.equal(await page.getByRole('checkbox',{name:'选中核实 批量核实失败'}).isChecked(),true);
+  assert.equal(await page.getByRole('checkbox',{name:'选中核实 批量核实成功'}).count(),0);
+
+  batchJobs[0]=batchResponse.results[0].job;
+  batchJobs.push({state:'unknown',title:'另一个人工核实任务',submissionId:'batch-manual',canManuallyReview:true});
+  await page.getByRole('button',{name:'刷新本机排期'}).click();
+  await page.getByRole('checkbox',{name:'选中核实 另一个人工核实任务'}).waitFor();
+  await page.route('**/api/douyin/jobs/manual-result',route=>{
+    const payload=route.request().postDataJSON();
+    assert.deepEqual(new Set(payload.submissionIds),new Set(['batch-error','batch-manual']));
+    assert.equal(payload.result,'not_published');
+    return route.fulfill({json:{results:[
+      {submissionId:'batch-manual',job:{...batchJobs[3],state:'failed',
+        manualReview:{result:'not_published',reviewedAt:Date.now()}}},
+      {submissionId:'batch-error',error:'记录已发生变化'},
+    ]}});
+  });
+  await page.getByRole('checkbox',{name:'全选可核实任务'}).check();
+  await page.getByRole('button',{name:'一键人工核实'}).click();
+  const batchManual=page.getByRole('dialog',{name:'回填人工核实结果'});
+  await batchManual.getByLabel('核实结果').selectOption('not_published');
+  await batchManual.getByRole('button',{name:'保存人工结果'}).click();
+  await page.getByText('人工核实已保存 1 条 · 失败 1 条',{exact:true}).waitFor();
+  await currentJobs.getByText('人工确认未发布',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('checkbox',{name:'选中核实 批量核实失败'}).isChecked(),true);
+
+
+
   assert.deepEqual(errors,[]);
   await xBrowser.close();
   const reopened=new XBrowser(xProfile,xOptions);

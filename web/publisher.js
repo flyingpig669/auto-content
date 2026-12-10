@@ -252,16 +252,17 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
     const {dialog,body}=openModal(single ? '删除当前草稿' : '一键清空本地草稿');
     const prompt=el('p',single
       ? `确定删除草稿「${targetDraft?.content?.title || currentId}」吗？此操作无法撤销。`
-      : `确定清空账号 ${identity} 下的全部 ${drafts.length} 条本地草稿吗？此操作无法撤销。`);
+      : `确定清理账号 ${identity} 下的本地草稿吗？仍有本机排期的草稿会保留，删除的草稿无法恢复。`);
     const feedback=el('p','','feedback');
     feedback.setAttribute('role','status');
     const actions=el('div',undefined,'actions');
-    const confirm=button(single ? '确认删除草稿' : '确认清空全部草稿',()=>action(actions,feedback,async()=>{
+    const confirm=button(single ? '确认删除草稿' : '确认清理草稿',()=>action(actions,feedback,async()=>{
       const result=await api('/api/douyin/drafts/delete',single ? {account:identity,draftId:currentId} : {account:identity});
       dialog.close();
       fill();
       await loadDrafts('');
-      message(byId('draft-feedback'),single ? '已删除所选草稿。' : `已清空全部 ${result.removed} 条本地草稿。`);
+      message(byId('draft-feedback'),single ? '已删除所选草稿。'
+        : `已删除 ${result.removed} 条本地草稿。${result.skipped ? `保留 ${result.skipped} 条仍有本机排期的草稿。` : ''}`);
       return {message:''};
     }),'danger');
     confirm.dataset.commit='';
@@ -478,6 +479,17 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
     return new Date(ms + 8 * 3600_000).toISOString().slice(5, 16).replace('T', ' ');
   }
 
+  let defaultStaggerStart = 0;
+  function staggerTiming() {
+    const mins=Math.max(1, Math.min(720, Math.trunc(Number(stagingStaggerInput?.value) || 30)));
+    const rawStart=stagingStartAtInput?.value;
+    const now=Date.now();
+    if (defaultStaggerStart<=now) defaultStaggerStart=Math.ceil((now + 15 * 60_000) / 60_000) * 60_000;
+    const startAt=rawStart ? formatDate(rawStart)
+      : formatDate(new Date(defaultStaggerStart + 8 * 3600_000).toISOString().slice(0, 16));
+    return { mins, startAt, startMs:Date.parse(startAt), mode:stagingDispatchMode?.value==='local' ? 'local' : 'auto' };
+  }
+
   function updateStaggerPreview() {
     if(!stagingSchedulePreview) return;
     const count=stagingItems.length;
@@ -485,15 +497,13 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
       stagingSchedulePreview.textContent='排期预览：待发配置台暂无作品。';
       return;
     }
-    const mins=Math.max(1, Number(stagingStaggerInput?.value) || 30);
-    const rawStart=stagingStartAtInput?.value;
-    const startMs=rawStart ? Date.parse(`${rawStart.slice(0,16)}+08:00`) : Date.now() + 15 * 60_000;
-    if(!Number.isFinite(startMs)) {
-      stagingSchedulePreview.textContent='排期预览：请选择有效的起始北京时间。';
+    const { mins, startMs, mode }=staggerTiming();
+    if(!Number.isFinite(startMs) || startMs<=Date.now()) {
+      stagingSchedulePreview.textContent='排期预览：请选择未来的起始北京时间。';
       return;
     }
     const endMs=startMs + (count - 1) * mins * 60_000;
-    const modeText=stagingDispatchMode?.value==='local' ? '本机定时排期' : '优先抖音排期（2小时内自动本机定时）';
+    const modeText=dispatchModes[mode];
     stagingSchedulePreview.textContent=count===1
       ? `排期预览：1 条作品 · ${formatBjLabel(startMs)}（北京时间） · ${modeText}`
       : `排期预览：${count} 条作品 · 每条间隔 ${mins} 分钟 · 第 1 条 ${formatBjLabel(startMs)} → 第 ${count} 条 ${formatBjLabel(endMs)}（北京时间） · ${modeText}`;
@@ -666,8 +676,8 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
     renderStagingDesk();
   }
 
-  async function dispatchStaged(ids) {
-    const result=await api('/api/collection/dispatch',{ids});
+  async function dispatchStaged(ids, plan) {
+    const result=await api('/api/collection/dispatch',{ids,plan});
     removeStaged(result.removedIds ?? ids);
     return result;
   }
@@ -691,16 +701,15 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
   }
 
   function buildBatchStaggerPayload() {
-    const mins=Math.max(1, Math.min(720, Number(stagingStaggerInput?.value) || 30));
-    const startAt=stagingStartAtInput?.value ? formatDate(stagingStartAtInput.value) : undefined;
-    const mode=stagingDispatchMode?.value==='local' ? 'local' : 'auto';
+    const { mins, startAt, startMs, mode }=staggerTiming();
+    if (!Number.isFinite(startMs) || startMs<=Date.now()) throw new Error('请选择未来的起始北京时间。');
     const music=stagingBatchMusic ? musicPlanFromValue(stagingBatchMusic.value) : undefined;
     return {
       ids:stagingItems.map(i=>i.id),
       account:stagingBatchAccount?.value || undefined,
       ...(music ? {music} : {}),
       dispatchMode:mode,
-      ...(startAt ? {staggerStartAt:startAt} : {}),
+      staggerStartAt:startAt,
       staggerMinutes:mins,
     };
   }
@@ -724,12 +733,11 @@ export function mountPublisher({api,byId,message,action,onStatusChanged,queue:pu
     const plan=buildBatchStaggerPayload();
     return confirmBatch([
       `${plan.ids.length} 条作品 · ${dispatchModes[plan.dispatchMode]} · 每条间隔 ${plan.staggerMinutes} 分钟`,
-      plan.staggerStartAt ? `起始时间：${formatTime(plan.staggerStartAt)}（北京时间）` : '按页面显示的默认起始时间计算。',
-      ...stagingItems.map(item=>item.title),
+      ...stagingItems.map((item,index)=>`${formatTime(Date.parse(plan.staggerStartAt)+index*plan.staggerMinutes*60_000)}（北京时间） · ${item.title}`),
     ],async()=>{
-      const planned=await api('/api/collection/batch-plan',plan);
-      const res=await dispatchStaged(plan.ids);
-      return {message:`已按 ${plan.staggerMinutes} 分钟间隔排期并入队 ${res.tasks?.length ?? planned.updated?.length ?? plan.ids.length} 条作品。`};
+      const {ids,...settings}=plan;
+      const res=await dispatchStaged(ids,settings);
+      return {message:`已按 ${plan.staggerMinutes} 分钟间隔排期并入队 ${res.tasks?.length ?? ids.length} 条作品。`};
     });
   }));
 

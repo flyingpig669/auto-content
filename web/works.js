@@ -1,6 +1,6 @@
 import { button, el, externalLink, feedback, formatTime, openModal, resultCard } from './workspace-ui.js';
 import { localRecordDeleteAction } from './work-records.js';
-import { douyinHosts, manualReviewButton, manualReviewDetails, formatBeijingInput as formatDate, publicationDisplayState, publicationLookupResult, publicationModes as modes, publicationScheduleTime, publicationStatusBadge, publicationStates } from './publishing-ui.js';
+import { createPublicationBatch, douyinHosts, isPublicationPending, manualReviewButton, manualReviewDetails, formatBeijingInput as formatDate, publicationDisplayState, publicationLookupResult, publicationModes as modes, publicationScheduleTime, publicationStatusBadge, publicationStates } from './publishing-ui.js';
 
 export function mountWorks({api,byId,message,action},confirmModal) {
   const worksForm=byId('works-form');
@@ -12,6 +12,24 @@ export function mountWorks({api,byId,message,action},confirmModal) {
   const workGeneration={local:0,platform:0};
   const latestWorksResult={local:null,platform:null};
   const lookups=new Map();
+
+  const batch=createPublicationBatch({
+    api, action, message, onChange:renderWorksView,
+    onResults({ results }) {
+      if (!latestWorksResult.local) return;
+      const updates=new Map();
+      for (const { submissionId, job, error } of results) {
+        lookups.set(submissionId, publicationLookupResult(job ?? {refreshError:error}));
+        if (job && !job.refreshError) updates.set(submissionId,job);
+      }
+      latestWorksResult.local.jobs=latestWorksResult.local.jobs.map(job=>updates.get(job.submissionId) ?? job);
+      renderWorksView();
+    },
+  });
+
+  function canSelectForLookup(job) {
+    return Boolean(job.submissionId && isPublicationPending(job) && !lookups.get(job.submissionId)?.pending);
+  }
 
   function formatCountdown(isoOrBeijing) {
     if (!isoOrBeijing) return '';
@@ -93,8 +111,10 @@ export function mountWorks({api,byId,message,action},confirmModal) {
     if(!job.submissionId) return card;
     const actions=el('div',undefined,'actions');
     const lookup=lookups.get(job.submissionId);
-    const check=button(lookup?.pending ? '正在回查抖音…' : '回查状态',()=>void lookupJob(job,accountName));
-    check.disabled=Boolean(lookup?.pending);
+    const checking=lookup?.pending || batch.isPending(job.submissionId);
+    const check=button(checking ? '正在回查抖音…' : '回查状态',()=>void lookupJob(job,accountName));
+    check.disabled=Boolean(checking);
+    if (canSelectForLookup(job)) actions.append(batch.checkbox(job.submissionId,job.title));
     if (!job.manualReview) actions.append(check);
     if (job.canManuallyReview) actions.append(manualReviewButton({
       api, action, submissionId:job.submissionId, title:job.title,
@@ -125,7 +145,7 @@ export function mountWorks({api,byId,message,action},confirmModal) {
   }
 
   async function lookupJob(job,accountName) {
-    if (lookups.get(job.submissionId)?.pending) return;
+    if (lookups.get(job.submissionId)?.pending || batch.isPending(job.submissionId)) return;
     const entry={pending:true};
     lookups.set(job.submissionId,entry);
     renderWorksView();
@@ -237,7 +257,8 @@ export function mountWorks({api,byId,message,action},confirmModal) {
     if(!filteredWorks.length) worksSec.append(el('p',latestWorksResult.platform?.works ? '当前筛选下没有平台作品。' : '点击「查询抖音作品与排期」读取网页。','result-summary'));
 
     const jobsSec=el('section',undefined,'works-section');
-    jobsSec.append(el('h2',`本机发布与排期任务（${filteredJobs.length}）`));
+    batch.sync(filteredJobs.filter(canSelectForLookup).map(job=>job.submissionId));
+    jobsSec.append(el('h2',`本机发布与排期任务（${filteredJobs.length}）`),batch.toolbar);
     const deletion=localRecordDeleteAction({
       account:accountName, jobs:filteredJobs, api, action, status:byId('works-local-feedback'),
       reload:()=>worksAccount.value===accountName ? loadWorks('local') : undefined,
@@ -285,6 +306,7 @@ export function mountWorks({api,byId,message,action},confirmModal) {
   worksForm.addEventListener('submit',event=>{event.preventDefault();void loadWorks('platform');});
   worksAccount.addEventListener('change',()=>{
     lookups.clear();
+    batch.reset();
     delete byId('works-local-feedback').dataset.lookup;
     workGeneration.local++;
     workGeneration.platform++;

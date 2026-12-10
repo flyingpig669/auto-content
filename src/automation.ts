@@ -211,6 +211,9 @@ export class AutomationEngine {
     const rule = this.store.getAutomationState().rule;
     const account = options.account?.trim() || rule.account;
     if (!account) throw new UserAction('请先选择目标抖音账号。');
+    if (this.store.isArchivePublished(archiveId, account) || this.store.activeArchivePublication(archiveId, account)) {
+      throw new UserAction('该归档已有发布任务，请先核实原任务。');
+    }
     const bilingual = options.bilingual ?? rule.bilingual;
     const effectiveRule = {
       template: rule.template,
@@ -221,6 +224,7 @@ export class AutomationEngine {
       const content = composeGalleryContent(item, images, effectiveRule);
       return this.agent.douyin_auto_publish({
         account,
+        sourceArchiveId:archiveId,
         content,
         scheduledAt: options.scheduledAt,
         mode: options.mode ?? 'auto',
@@ -285,7 +289,7 @@ export class AutomationEngine {
           excludeLinks: profile.excludeLinks,
         });
         // 先对比去重，再只对未发布的新帖截取双语图
-        const freshPosts = found.results.filter(post => !this.store.isArchivePublished(post.id, rule.account));
+        const freshPosts = found.results.filter(post => !this.store.isArchivePublished(post.id, rule.account) && !this.store.activeArchivePublication(post.id, rule.account));
         let captured = 0;
         for (const post of freshPosts) {
           if (captured >= rule.maxPerRun) break;
@@ -303,7 +307,7 @@ export class AutomationEngine {
       const tagNeedle = rule.tagFilter.trim().toLowerCase();
       const candidates = list.filter(item => {
         if (!item.originals.length) return false;
-        if (this.store.isArchivePublished(item.id, rule.account)) return false;
+        if (this.store.isArchivePublished(item.id, rule.account) || this.store.activeArchivePublication(item.id, rule.account)) return false;
         if (tagNeedle && !item.tags.some(tag => tag.toLowerCase().includes(tagNeedle))) return false;
         return true;
       }).slice(0, rule.maxPerRun);
@@ -350,6 +354,7 @@ export class AutomationEngine {
                 if (c.skipReason || !c.content) return;
                 const job = await this.agent.douyin_auto_publish({
                   account: c.rule.account,
+                  sourceArchiveId:c.archive.id,
                   content: c.content,
                   scheduledAt: c.scheduledAt,
                   mode: c.rule.dispatchMode === 'staggered' && c.rule.staggerMinutes < 120 ? 'local' : 'auto',
@@ -364,7 +369,7 @@ export class AutomationEngine {
                   c.log = {
                     archiveId: c.archive.id,
                     title: job.title,
-                    status: job.state === 'queued' ? 'queued' : job.state === 'scheduled' ? 'scheduled' : 'published',
+                    status: job.state as 'queued' | 'scheduled' | 'submitted' | 'reviewing' | 'published',
                     jobId: job.previewId,
                     submissionId: job.submissionId ?? undefined,
                     workId: job.work?.id ?? undefined,
@@ -377,7 +382,7 @@ export class AutomationEngine {
                   c.log = {
                     archiveId: c.archive.id,
                     title: job.title,
-                    status: 'failed',
+                    status: job.state === 'unknown' ? 'unknown' : 'failed',
                     jobId: job.previewId,
                     submissionId: job.submissionId ?? undefined,
                     workId: job.work?.id ?? undefined,
@@ -408,7 +413,7 @@ export class AutomationEngine {
             }, rule.bilingual);
 
             if (log.status === 'skipped') skipped++;
-            else if (log.status === 'failed') failed++;
+            else if (log.status === 'failed' || log.status === 'unknown') failed++;
             else succeeded++;
             items.push(log);
           } catch (error) {

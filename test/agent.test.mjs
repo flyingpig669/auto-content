@@ -21,9 +21,10 @@ async function fixture(t) {
     async identity() { return state.handle; },
     async prepare(account, expected, content, time) {
       if (expected !== state.handle) throw Error('identity mismatch');
-      return {supported:!time || state.native, visibilityLabel:'公开', formSummary:content.title};
+      return {supported:!time || state.native, visibilityLabel:'公开', formSummary:state.formSummary ?? content.title};
     },
     async works(account, expected, page) {
+      state.listReads = (state.listReads ?? 0) + 1;
       await state.listGate;
       if (expected !== state.handle) throw Error('identity mismatch');
       return page === 1 ? state.rows : [];
@@ -106,8 +107,39 @@ test('点击后断线，重启只回查并发现作品', async t => {
   assert.equal(state.clicks, 1);
 });
 
+test('归档待核实阻止重复提交，人工确认未发后才允许重投', async t => {
+  const {agent,state,restart}=await fixture(t);
+  state.outcome='before-result';
+  const request={account:'main',sourceArchiveId:'12345',content:article,mode:'auto'};
+  const pending=await agent.douyin_auto_publish(request);
+  assert.equal(pending.state,'unknown');
+  const restarted=restart();
+  await assert.rejects(restarted.douyin_auto_publish(request),/请先核实原任务/u);
+  assert.equal(state.clicks,1);
+  await restarted.douyin_record_manual_result(pending.submissionId,{result:'not_published'});
+  state.outcome='ok';
+  assert.equal((await restarted.douyin_auto_publish(request)).state,'reviewing');
+  assert.equal(state.clicks,2);
+});
+
+test('评论待核实可恢复为可回复，也可人工确认已发送',async t=>{
+  const {agent,currentStore,restart}=await fixture(t);
+  const store=currentStore();
+  assert.equal(store.claimCommentReply('owner1','comment-one',{workTitle:'作品',author:'读者',comment:'评论',reply:'回复'}),true);
+  assert.equal(store.hasCommentReply('owner1','comment-one'),true);
+  assert.equal(agent.douyin_pending_comment_replies('main')[0].details.reply,'回复');
+  const restored=restart();
+  await restored.douyin_review_comment_reply('main','comment-one',false);
+  assert.equal(currentStore().hasCommentReply('owner1','comment-one'),false);
+  assert.equal(currentStore().claimCommentReply('owner1','comment-one'),true);
+  await restored.douyin_review_comment_reply('main','comment-one',true);
+  assert.equal(currentStore().hasCommentReply('owner1','comment-one'),true);
+  assert.deepEqual(restored.douyin_pending_comment_replies('main'),[]);
+});
+
 test('发布回执与作品回查分开记录，平台确认后才显示已发布', async t => {
   const {agent, state} = await fixture(t);
+  state.formSummary = `${article.title} 作品正文和话题`;
   const entry = await prepared(agent);
   state.outcome = 'receipt-only';
   const pending = await agent.douyin_submit(entry);
@@ -118,6 +150,25 @@ test('发布回执与作品回查分开记录，平台确认后才显示已发�
   const actual = await agent.douyin_job({submissionId:entry.submissionId, refresh:true});
   assert.equal(actual.state, 'published');
   assert.equal(state.clicks, 1);
+});
+
+test('批量核实复用同账号同类型的作品页，并逐条返回结果', async t => {
+  const { agent, state } = await fixture(t);
+  state.outcome = 'receipt-only';
+  const first = await prepared(agent, { ...article, title:'已找到的批量作品' });
+  const second = await prepared(agent, { ...article, title:'仍待核实的批量作品' });
+  await agent.douyin_submit(first);
+  await agent.douyin_submit(second);
+  state.rows = [work('10001', '已找到的批量作品', 'published')];
+  const readsBefore = state.listReads;
+  const results = await agent.douyin_jobs_lookup([first.submissionId, 'missing', second.submissionId, first.submissionId]);
+  const byId = new Map(results.map(entry => [entry.submissionId, entry]));
+  assert.equal(results.length,3);
+  assert.equal(byId.get(first.submissionId).job.state,'published');
+  assert.equal(byId.get(second.submissionId).job.state,'submitted');
+  assert.match(byId.get('missing').error,/找不到/);
+  assert.equal(state.listReads - readsBefore,1);
+  assert.equal(state.clicks,2);
 });
 
 test('待核实任务支持回填人工发布结果，记录跨重启保留且不会再次提交', async t => {
@@ -168,6 +219,22 @@ test('本机排期回退、改期、持久化、同账号重复调度以及错�
   assert.equal(state.clicks, 1);
 });
 
+test('待执行本机排期保护关联草稿，取消后可修改或删除', async t => {
+  const {agent} = await fixture(t);
+  const scheduled = await prepared(agent, article, at(15), 'local');
+  await agent.douyin_submit(scheduled);
+  const spare = await agent.douyin_save_draft({account:'main', content:{...article, title:'未排期草稿'}});
+  await assert.rejects(agent.douyin_save_draft({account:'main', draftId:scheduled.draft.id, content:article}), /取消原排期/u);
+  await assert.rejects(agent.douyin_delete_draft({account:'main', draftId:scheduled.draft.id}), /取消原排期/u);
+  assert.deepEqual(await agent.douyin_delete_draft({account:'main'}), {removed:1, skipped:1});
+  assert.equal(agent.douyin_drafts({account:'main'}).some(draft=>draft.id===spare.id),false);
+  const cancel = await agent.douyin_schedule_change({
+    account:'main',target:{type:'local',id:scheduled.submissionId},action:{type:'cancel'},
+  });
+  assert.equal((await agent.douyin_submit(await agent.douyin_confirm(cancel))).state,'cancelled');
+  assert.deepEqual(await agent.douyin_delete_draft({account:'main',draftId:scheduled.draft.id}), {removed:1,skipped:0});
+});
+
 test('原生排期用作品 ID 核对改期与取消', async t => {
   const {agent} = await fixture(t);
   const entry = await prepared(agent, article, at(120));
@@ -184,6 +251,7 @@ test('原生排期用作品 ID 核对改期与取消', async t => {
   assert.equal(checked.scheduledAtBeijing, '2026-12-06 16:00');
   const cancel = await agent.douyin_schedule_change({account:'main', target, action:{type:'cancel'}});
   assert.equal((await agent.douyin_submit(await agent.douyin_confirm(cancel))).state, 'cancelled');
+  assert.equal((await agent.douyin_job({submissionId:entry.submissionId,refresh:true})).state,'cancelled');
 });
 
 test('确认后检测素材被修改、账号切换及跨账号草稿访问', async t => {

@@ -42,6 +42,11 @@ export class Store {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (handle, comment_key)
       );
+      CREATE TABLE IF NOT EXISTS douyin_comment_reply_details (
+        handle TEXT NOT NULL, comment_key TEXT NOT NULL, details TEXT NOT NULL,
+        PRIMARY KEY (handle, comment_key),
+        FOREIGN KEY (handle, comment_key) REFERENCES douyin_comment_replies(handle, comment_key) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS douyin_comment_works (
         handle TEXT PRIMARY KEY, works TEXT NOT NULL, updated_at INTEGER NOT NULL
       );
@@ -92,7 +97,7 @@ export class Store {
     return this.db.prepare('SELECT name, handle FROM accounts ORDER BY name').all() as Account[];
   }
   hasCommentReply(handle: string, key: string) {
-    return Boolean(this.db.prepare('SELECT 1 FROM douyin_comment_replies WHERE handle=? AND comment_key=?').get(handle, key));
+    return Boolean(this.db.prepare('SELECT 1 FROM douyin_comment_replies WHERE handle=? AND comment_key=? AND state<>\'not_sent\'').get(handle, key));
   }
   commentWorks(handle: string): CommentWorksSnapshot | null {
     const row = this.db.prepare('SELECT works, updated_at FROM douyin_comment_works WHERE handle=?').get(handle);
@@ -106,8 +111,34 @@ export class Store {
       .run(handle, JSON.stringify(works), updatedAt);
     return { ...works, updatedAt };
   }
-  claimCommentReply(handle: string, key: string) {
-    return this.db.prepare("INSERT OR IGNORE INTO douyin_comment_replies VALUES (?, ?, 'pending', ?)").run(handle, key, this.now()).changes === 1;
+  claimCommentReply(handle: string, key: string, details?: { workTitle:string; author:string; comment:string; reply:string }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const claimed = this.db.prepare(`INSERT INTO douyin_comment_replies VALUES (?, ?, 'pending', ?)
+        ON CONFLICT(handle, comment_key) DO UPDATE SET state='pending', updated_at=excluded.updated_at
+        WHERE douyin_comment_replies.state='not_sent'`).run(handle, key, this.now()).changes === 1;
+      if (claimed && details) this.db.prepare(`INSERT INTO douyin_comment_reply_details VALUES (?, ?, ?)
+        ON CONFLICT(handle, comment_key) DO UPDATE SET details=excluded.details`).run(handle, key, JSON.stringify(details));
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  pendingCommentReplies(handle: string) {
+    const rows = this.db.prepare(`SELECT r.comment_key, r.updated_at, d.details FROM douyin_comment_replies r
+      LEFT JOIN douyin_comment_reply_details d USING(handle,comment_key)
+      WHERE r.handle=? AND r.state='pending' ORDER BY r.updated_at DESC`).all(handle);
+    return rows.map(row=>({
+      key:String(row.comment_key), updatedAt:Number(row.updated_at),
+      details:row.details ? JSON.parse(String(row.details)) as {workTitle:string;author:string;comment:string;reply:string} : null,
+    }));
+  }
+  reviewCommentReply(handle: string, key: string, sent: boolean) {
+    const result = this.db.prepare(`UPDATE douyin_comment_replies SET state=?, updated_at=?
+      WHERE handle=? AND comment_key=? AND state='pending'`).run(sent ? 'sent' : 'not_sent', this.now(), handle, key);
+    if (!result.changes) throw new UserAction('这条评论已核实或找不到，请刷新列表。');
   }
   confirmCommentReply(handle: string, key: string) {
     this.db.prepare("UPDATE douyin_comment_replies SET state='sent', updated_at=? WHERE handle=? AND comment_key=?").run(this.now(), handle, key);
@@ -139,11 +170,17 @@ export class Store {
     if (!write.changes) throw new UserAction('草稿属于另一个账号。');
     return this.draft(id);
   }
+  draftHasLocalSchedule(account: string, draftId: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM jobs
+      WHERE account=? AND state IN ('queued','running') AND json_extract(operation,'$.mode')='local'
+      AND json_extract(operation,'$.draft.id')=? LIMIT 1`).get(account, draftId));
+  }
   deleteDraft(account: string, draftId?: string) {
-    if (draftId) {
-      return Number(this.db.prepare('DELETE FROM drafts WHERE account=? AND id=?').run(account, draftId).changes);
-    }
-    return Number(this.db.prepare('DELETE FROM drafts WHERE account=?').run(account).changes);
+    const result = this.db.prepare(`DELETE FROM drafts WHERE account=? AND (? IS NULL OR id=?)
+      AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.account=drafts.account
+        AND jobs.state IN ('queued','running') AND json_extract(jobs.operation,'$.mode')='local'
+        AND json_extract(jobs.operation,'$.draft.id')=drafts.id)`).run(account, draftId ?? null, draftId ?? null);
+    return Number(result.changes);
   }
   preview(account: string, operation: Operation) {
     const id = randomUUID();
@@ -183,9 +220,31 @@ export class Store {
       JSON.stringify(operation), this.now(), job.id, job.revision);
     return this.job(job.id);
   }
+  syncNativePublication(account: string, workId: string, state: 'cancelled' | 'scheduled', scheduledAt?: number) {
+    const related = this.db.prepare(`SELECT * FROM jobs
+      WHERE account=? AND json_extract(operation,'$.type')='publish' AND json_extract(operation,'$.mode')='native'
+      AND json_extract(evidence,'$.workId')=? AND state='scheduled'`).all(account, workId).map(readJob);
+    return related.flatMap(job => {
+      if (job.operation.type !== 'publish' || !job.submissionId) return [];
+      const work = job.evidence.work;
+      this.update(job, state, {
+        operation:{ ...job.operation, scheduledAt:scheduledAt ?? job.operation.scheduledAt },
+        evidence:work && scheduledAt !== undefined ? { ...job.evidence, work:{ ...work, scheduledAt } } : job.evidence,
+      });
+      return [job.submissionId];
+    });
+  }
   due() {
     return this.db.prepare(`SELECT * FROM jobs WHERE state='queued' AND due_at<=? ORDER BY due_at LIMIT 100`)
       .all(this.now()).map(readJob);
+  }
+  activeArchivePublication(archiveId: string, account: string, except = '') {
+    return Boolean(this.db.prepare(`SELECT 1 FROM jobs WHERE account=? AND id<>?
+      AND state IN ('confirmed','queued','running','submitted','unknown','scheduled','reviewing','published')
+      AND (json_extract(operation,'$.sourceArchiveId')=? OR id IN (
+        SELECT json_extract(item.value,'$.jobId') FROM automation_runs, json_each(items_json) AS item
+        WHERE json_extract(item.value,'$.archiveId')=?
+      )) LIMIT 1`).get(account, except, archiveId, archiveId));
   }
   activePublication(draftId: string, except: string, version: number) {
     return this.db.prepare(`SELECT id FROM jobs
@@ -201,6 +260,8 @@ export class Store {
       .get(account, except, workId);
   }
   recover() {
+    this.db.prepare(`UPDATE jobs SET state='cancelled', error='服务重启，归档发布尚未发出。', revision=revision+1, updated_at=?
+      WHERE state='confirmed' AND json_extract(operation,'$.sourceArchiveId') IS NOT NULL`).run(this.now());
     this.db.prepare(`UPDATE jobs SET state='unknown', error='服务重启，请回查平台结果。', revision=revision+1, updated_at=?
       WHERE state='running'`).run(this.now());
   }
@@ -236,7 +297,8 @@ export class Store {
       .run(lastRunAt, nextRunAt, this.now());
   }
   isArchivePublished(archiveId: string, account: string) {
-    return Boolean(this.db.prepare('SELECT 1 FROM automation_published WHERE archive_id=? AND account=?').get(archiveId, account));
+    return Boolean(this.db.prepare(`SELECT 1 FROM automation_published p LEFT JOIN jobs j ON j.id=p.job_id
+      WHERE p.archive_id=? AND p.account=? AND (j.id IS NULL OR j.state NOT IN ('failed','blocked','missed','cancelled'))`).get(archiveId, account));
   }
   publishedArchiveIds(account: string): string[] {
     if (!account) return [];

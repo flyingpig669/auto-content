@@ -1,5 +1,7 @@
 import { button, el, externalLink, feedback, mediaThumbnail, modalActions, openModal } from './workspace-ui.js';
 
+import { showManualResultForm } from './publishing-ui.js';
+
 const formatLabels = { news: '图文文章', newspic: '图片消息' };
 
 export function publicationControls({ api, action }, { workUrl, publishId }, status) {
@@ -94,7 +96,8 @@ export function mountWechat({ api, action, byId, message, queue }) {
     }
     body.append(article);
 
-    const status = feedback(verifiedMessage || data.problem || (data.published ? '此稿件已通过公众号浏览器发表。'
+    const status = feedback(verifiedMessage || data.problem || (data.manualReview?.result === 'published' ? '人工确认公众号已发表。'
+      : data.published ? '公众号已发表此稿件。'
       : data.channel === 'browser' && data.draftSaved && !data.readyToPublish ? '当前预览与已保存草稿不同。请重新打开已同步版本，或在公众号草稿箱编辑原稿。'
         : data.readyToPublish ? '当前版本已在微信草稿箱。' : ''));
     const actions = modalActions(
@@ -127,6 +130,19 @@ export function mountWechat({ api, action, byId, message, queue }) {
       };
       actions.append(check('回查微信草稿', false));
       if (data.problem && data.format === 'newspic') actions.append(check('检查并补齐原草稿图片', true));
+    }
+    if (data.canReviewPublication) {
+      actions.append(button('人工核实发表结果', () => showManualResultForm({
+        action,title:data.fields.title,linkLabel:'公众号文章链接（可选）',
+        help:'请先核对公众号后台的发表记录，再填写人工结果。',
+        async save(result) {
+          await api('/api/wechat/manual-result', {previewId:data.previewId,...result});
+          void queue.refresh();
+          const refreshed=await api('/api/wechat/preview', {source,channel:data.channel,format:data.format,fields:data.fields});
+          return {afterClose:()=>showConfirmation(source,refreshed,previous,
+            result.result==='published' ? '人工确认公众号已发表。' : '人工确认未发表。')};
+        },
+      }), 'secondary'));
     }
     if (!data.problem && !data.publishId && !data.published) {
       if (data.channel === 'browser') {

@@ -92,7 +92,8 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
         } catch (error) {
           if (error instanceof CommentSendUncertain) {
             if (error.verification) await ctx.checkpoint(error.verification, batch.account);
-            return { failed: true, requiresReview: true, message: `已确认发送 ${sent} 条。 ${error.message}` };
+            return { failed: true, requiresReview: true, reviewKey:`comment:${batch.handle}:${item.key}`,
+              message: `已确认发送 ${sent} 条。 ${error.message}` };
           }
           if (sent && error instanceof UserAction) throw new UserAction(`已确认发送 ${sent} 条。 ${error.message}`);
           throw error;
@@ -103,6 +104,20 @@ export function registerCommentRoutes(app: HttpApp, { agent, queue, settings }: 
         : workCount ? `检查了 ${workCount} 个作品，没有可回复的未回复评论。` : '没有找到已发布的视频。' };
     });
   }
+
+  app.post(`${prefix}/pending`, async ctx => {
+    const {account}=await ctx.body(z.strictObject({account:accountName}));
+    if (!agent.douyin_pending_comment_replies) throw new UserAction('当前服务无法读取待核实评论。');
+    ctx.json(200,{items:agent.douyin_pending_comment_replies(account)});
+  });
+  app.post(`${prefix}/manual-result`, async ctx => {
+    const input=await ctx.body(z.strictObject({account:accountName,commentKey:key,sent:z.boolean()}));
+    if (!agent.douyin_review_comment_reply) throw new UserAction('当前服务无法回填评论核实结果。');
+    await agent.douyin_review_comment_reply(input.account,input.commentKey,input.sent);
+    queue.recordExternalReview(`comment:${handleFor(input.account)}:${input.commentKey}`,input.sent,
+      input.sent ? '人工确认这条回复已发送。' : '人工确认这条回复未发送，可重新抽取。');
+    ctx.json(200,{ok:true});
+  });
 
   app.get(`${prefix}/presets`, ctx => ctx.json(200, { items: commentPromptPresets }));
 
